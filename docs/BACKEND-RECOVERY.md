@@ -35,6 +35,8 @@ Codex 仍使用各角色独立的 `CODEX_HOME` 和桥接拥有的 app-server 子
 
 Antigravity ACP 原生 MCP 可能为工具调用附加或要求 `toolSummary`。专用适配器仅扩展工具 schema 的顶层对象及根部 `oneOf`、`anyOf`、`allOf` 的对象分支以接纳该元数据，并在调用前移除；嵌套业务参数及 `qq_draft` 各 action 的严格校验保持不变。权限检查、发送前草稿审阅也保持不变，历史草稿不会自动发送。
 
+联合分支中的业务字段也会投影到工具目录的顶层参数，便于只读取顶层字段的原生客户端完整发现 `qq_draft` 的操作、草稿编号、版本及审阅凭证。原联合分支仍负责各操作的严格校验。收到 `preparation.state: ready` 后，角色根据当前输入决定是否用 `qq_draft` 的 `continue` 操作、返回的草稿编号和版本、当前 `inputReview` 凭证继续；重复原发送调用仅核对旧结果，读取框架源码也不会提交草稿。
+
 ## 接口与验证
 
 `GET /api/status` 的 `backends` 提供状态快照。管理员使用 `POST /api/backend`，传 `id` 和 `action`（`check`、`recover`、`discover`、`settings`）；选择实例额外传 `candidateId`，开关传 `autoReconnect`。沿用管理员认证、Origin/Host 防护和 live 模式边界，模型工具目录不暴露这些运维接口。响应只显示归一化错误，不向管理台传递底层凭据诊断。

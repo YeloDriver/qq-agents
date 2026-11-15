@@ -14,6 +14,11 @@ test("native MCP accepts CLI summaries across draft actions without weakening bu
   const tools = toolSpecs(["qq_draft"]);
   const original = structuredClone(tools);
   const calls = [];
+  const ref = {
+    draftId: "11111111-1111-4111-8111-111111111111",
+    expectedVersion: 1,
+  };
+  const reviewToken = "a".repeat(64);
   const server = http.createServer(async (req, res) => {
     assert.equal(req.headers.authorization, "Bearer synthetic-mcp-token");
     res.writeHead(200, { "content-type": "application/json" });
@@ -25,6 +30,13 @@ test("native MCP accepts CLI summaries across draft actions without weakening bu
     const call = JSON.parse(body);
     calls.push(call);
     const parsed = draftDefinitions.qq_draft[1].safeParse(call.arguments);
+    const result =
+      parsed.success && call.arguments.action === "prepare"
+        ? {
+            draft: { draftId: ref.draftId, version: ref.expectedVersion },
+            preparation: { state: "ready", token: reviewToken },
+          }
+        : { action: call.arguments.action, confirmed: parsed.success };
     res.end(
       JSON.stringify({
         ...(parsed.success ? {} : { isError: true }),
@@ -32,7 +44,7 @@ test("native MCP accepts CLI summaries across draft actions without weakening bu
           {
             type: "text",
             text: parsed.success
-              ? "synthetic-confirmed"
+              ? JSON.stringify(result)
               : "INVALID_TOOL_ARGUMENTS",
           },
         ],
@@ -63,13 +75,31 @@ test("native MCP accepts CLI summaries across draft actions without weakening bu
   });
   await client.connect(transport);
   const listed = await client.listTools();
-  const validate = new AjvJsonSchemaValidator().getValidator(
-    listed.tools[0].inputSchema,
-  );
-  const ref = {
-    draftId: "11111111-1111-4111-8111-111111111111",
-    expectedVersion: 1,
-  };
+  const inputSchema = listed.tools[0].inputSchema;
+  const validate = new AjvJsonSchemaValidator().getValidator(inputSchema);
+  const rootProperties = inputSchema.properties || {};
+  assert.deepEqual(rootProperties.action?.enum, [
+    "list",
+    "read",
+    "revise",
+    "discard",
+    "prepare",
+    "continue",
+  ]);
+  assert.deepEqual(inputSchema.required, ["action"]);
+  assert.equal(inputSchema.oneOf.length, 6);
+  for (const key of ["action", "draftId", "expectedVersion", "inputReview"]) {
+    assert.ok(
+      Object.hasOwn(rootProperties, key),
+      `catalog root properties [${Object.keys(rootProperties).join(", ")}] must advertise ${key} to clients that only inspect the root schema`,
+    );
+  }
+  const rootOnlyArguments = (input) =>
+    Object.fromEntries(
+      Object.entries(input).filter(([key]) =>
+        Object.hasOwn(rootProperties, key),
+      ),
+    );
   const inputs = [
     { action: "list" },
     { action: "read", draftId: ref.draftId },
@@ -81,24 +111,74 @@ test("native MCP accepts CLI summaries across draft actions without weakening bu
     },
     { action: "discard", ...ref },
     { action: "prepare", ...ref },
-    {
-      action: "continue",
-      ...ref,
-      inputReview: { token: "a".repeat(64), decision: "continue" },
-    },
   ];
+  let prepared;
   for (const input of inputs) {
     assert.equal(validate(input).valid, true);
-    const args = { ...input, toolSummary: "Handle this saved draft" };
+    assert.equal(draftDefinitions.qq_draft[1].safeParse(input).success, true);
+    const args = rootOnlyArguments({
+      ...input,
+      toolSummary: "Handle this saved draft",
+    });
+    assert.deepEqual(args, {
+      ...input,
+      toolSummary: "Handle this saved draft",
+    });
     assert.equal(validate(args).valid, true, input.action);
     const result = await client.callTool({ name: "qq_draft", arguments: args });
     assert.notEqual(result.isError, true);
     assert.deepEqual(calls.at(-1), { name: "qq_draft", arguments: input });
+    if (input.action === "prepare")
+      prepared = JSON.parse(result.content[0].text);
   }
-  const continuation = inputs.at(-1);
+  assert.equal(prepared.preparation.state, "ready");
+  assert.equal(prepared.preparation.token, reviewToken);
+  const continuation = {
+    action: "continue",
+    draftId: prepared.draft.draftId,
+    expectedVersion: prepared.draft.version,
+    inputReview: {
+      token: prepared.preparation.token,
+      decision: "continue",
+    },
+  };
+  const continuationArgs = rootOnlyArguments({
+    ...continuation,
+    toolSummary: "Continue the reviewed draft",
+  });
+  assert.deepEqual(continuationArgs, {
+    ...continuation,
+    toolSummary: "Continue the reviewed draft",
+  });
+  assert.equal(validate(continuationArgs).valid, true, "continue");
+  const continued = await client.callTool({
+    name: "qq_draft",
+    arguments: continuationArgs,
+  });
+  assert.notEqual(continued.isError, true);
+  assert.deepEqual(calls.at(-1), {
+    name: "qq_draft",
+    arguments: continuation,
+  });
   for (const args of [
     { ...continuation, unexpected: true, toolSummary: "synthetic" },
     { ...continuation, expectedVersion: "1", toolSummary: "synthetic" },
+    { ...continuation, expectedVersion: 0, toolSummary: "synthetic" },
+    { ...continuation, action: "send", toolSummary: "synthetic" },
+    { action: "list", draftId: ref.draftId, toolSummary: "synthetic" },
+    { action: "read", ...ref, toolSummary: "synthetic" },
+    {
+      action: "prepare",
+      ...ref,
+      inputReview: continuation.inputReview,
+      toolSummary: "synthetic",
+    },
+    {
+      action: "continue",
+      ...continuation,
+      position: 0,
+      toolSummary: "synthetic",
+    },
     {
       ...continuation,
       inputReview: { ...continuation.inputReview, toolSummary: "nested" },
@@ -111,6 +191,11 @@ test("native MCP accepts CLI summaries across draft actions without weakening bu
     },
   ]) {
     assert.equal(validate(args).valid, false);
+    const { toolSummary: _summary, ...bridgeArgs } = args;
+    assert.equal(
+      draftDefinitions.qq_draft[1].safeParse(bridgeArgs).success,
+      false,
+    );
     const result = await client.callTool({ name: "qq_draft", arguments: args });
     assert.equal(result.isError, true);
     assert.equal(Object.hasOwn(calls.at(-1).arguments, "toolSummary"), false);

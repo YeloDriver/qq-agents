@@ -37,25 +37,81 @@ const server = new Server(
   { name: "qq-agents", version: "1.0.0" },
   { capabilities: { tools: {} } },
 );
-/** Allow CLI metadata only on the call object, including strict union branches.
- * Nested business objects must retain their original validation boundaries.
+/** Combine model-facing alternatives without replacing authoritative branches.
+ * @param {any} left @param {any} right @returns {any} */
+function propertyAlternatives(left, right) {
+  if (JSON.stringify(left) === JSON.stringify(right)) return left;
+  const alternatives = [left, right].flatMap((schema) =>
+    Object.keys(schema).length === 1 && Array.isArray(schema.anyOf)
+      ? schema.anyOf
+      : [schema],
+  );
+  if (
+    alternatives.every(
+      (schema) =>
+        schema.type === "string" &&
+        Object.keys(schema).every((key) =>
+          ["type", "const", "enum"].includes(key),
+        ) &&
+        (typeof schema.const === "string" ||
+          (Array.isArray(schema.enum) &&
+            schema.enum.every(
+              (/** @type {any} */ value) => typeof value === "string",
+            ))),
+    )
+  )
+    return {
+      type: "string",
+      enum: [
+        ...new Set(
+          alternatives.flatMap((schema) => schema.enum ?? [schema.const]),
+        ),
+      ],
+    };
+  return { anyOf: alternatives };
+}
+/** Expose union fields to native clients that project only root properties.
+ * Retain the strict branches and leave nested business schemas untouched.
  * @param {any} schema @returns {any} */
 function nativeInputSchema(schema) {
   if (!schema || typeof schema !== "object" || Array.isArray(schema))
     return schema;
   const result = { ...schema };
-  if (schema.type === "object" || schema.properties)
+  const properties = { ...schema.properties };
+  const required = new Set(schema.required || []);
+  for (const key of ["oneOf", "anyOf", "allOf"]) {
+    if (!Array.isArray(schema[key])) continue;
+    const branches = schema[key].map(nativeInputSchema);
+    result[key] = branches;
+    for (const branch of branches) {
+      for (const [name, value] of Object.entries(branch?.properties || {}))
+        properties[name] = Object.hasOwn(properties, name)
+          ? propertyAlternatives(properties[name], value)
+          : value;
+    }
+    const branchRequired = branches.map(
+      (/** @type {any} */ branch) => branch?.required || [],
+    );
+    const candidates =
+      key === "allOf"
+        ? branchRequired.flat()
+        : (branchRequired[0] || []).filter((/** @type {string} */ name) =>
+            branchRequired.every((/** @type {string[]} */ fields) =>
+              fields.includes(name),
+            ),
+          );
+    for (const name of candidates) required.add(name);
+  }
+  if (schema.type === "object" || Object.keys(properties).length)
     result.properties = {
-      ...schema.properties,
+      ...properties,
       toolSummary: {
         type: "string",
         description:
           "CLI display summary only; never a bridge argument or authorization.",
       },
     };
-  for (const key of ["oneOf", "anyOf", "allOf"])
-    if (Array.isArray(schema[key]))
-      result[key] = schema[key].map(nativeInputSchema);
+  if (required.size) result.required = [...required];
   return result;
 }
 server.setRequestHandler(ListToolsRequestSchema, async () => {
