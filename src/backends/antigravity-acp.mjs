@@ -6,6 +6,34 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { MAX_VIDEO_DETAIL_FRAMES } from "../video/policy.mjs";
 
 const LIMIT = 128 * 1024 * 1024;
+const DIAGNOSTIC_LIMIT = 8192;
+
+/** @param {any} content */
+function hasResponseContent(content) {
+  if (content?.type === "text")
+    return typeof content.text === "string" && content.text.trim().length > 0;
+  if (content?.type === "image" || content?.type === "audio")
+    return typeof content.data === "string" && content.data.length > 0;
+  if (content?.type === "resource_link")
+    return typeof content.uri === "string" && content.uri.trim().length > 0;
+  if (content?.type === "resource")
+    return (
+      (typeof content.resource?.text === "string" &&
+        content.resource.text.trim().length > 0) ||
+      (typeof content.resource?.blob === "string" &&
+        content.resource.blob.length > 0)
+    );
+  return false;
+}
+
+/** @param {string} text */
+function isLocationRefusal(text) {
+  // Only the standalone native refusal is an error. Ordinary discussion or
+  // quoted diagnostics in an assistant response must remain valid prose.
+  return /^(?:Error:\s*)?(?:agent executor error:\s*)?(?:generating and executing:\s*)?FAILED_PRECONDITION \(code 400\): User location is not supported for the API use\.?$/i.test(
+    text.trim(),
+  );
+}
 
 /** @param {string} route @param {{receiptId: string}} [body] */
 async function takeAcpMedia(route, body) {
@@ -115,6 +143,22 @@ export async function runAcp(
     acceptingUsage = false;
   /** @type {{used: number, size: number} | undefined} */
   let contextUsage;
+  let responseSeen = false,
+    toolOutcomeSeen = false,
+    generationFailed = false,
+    responseText = "",
+    responseTruncated = false,
+    diagnosticText = "",
+    acceptingDiagnostics = false,
+    draining = false;
+  /** @type {() => void} */
+  let resolveDrained;
+  /** @type {Promise<void>} */
+  const drained = new Promise((resolve) => {
+    resolveDrained = resolve;
+  });
+  /** @type {Set<string>} */
+  const promptTools = new Set();
   let stopping = false;
   const stop = () => {
     if (stopping) return;
@@ -155,9 +199,25 @@ export async function runAcp(
     stop();
   };
   child.once("error", fail);
-  child.once("close", fail);
+  child.once("close", () => {
+    acceptingDiagnostics = false;
+    if (!draining) fail();
+    resolveDrained();
+  });
   child.stdin?.on("error", fail);
-  child.stderr?.on("data", () => {}); // Provider diagnostics may contain private inputs.
+  child.stderr?.setEncoding("utf8");
+  child.stderr?.on("data", (data) => {
+    if (!acceptingDiagnostics) return;
+    // Inspect only the native executor's fatal marker, not login warnings or
+    // tool errors. Retain a bounded private window and never forward its text.
+    diagnosticText = (diagnosticText + data).slice(-DIAGNOSTIC_LIMIT);
+    if (
+      /(?:^|\n)(?:E\d{4}\s+[^\r\n]*\berrorreport\.go:\d+\]\s*)?agent executor error:\s*generating and executing:\s*\S/.test(
+        diagnosticText,
+      )
+    )
+      generationFailed = true;
+  });
   child.stdout?.setEncoding("utf8");
   child.stdout?.on("data", (data) => {
     bytes += Buffer.byteLength(data);
@@ -190,11 +250,9 @@ export async function runAcp(
           );
         } else if (message.method === "session/update") {
           const update = message.params?.update;
-          if (
-            acceptingUsage &&
-            message.params?.sessionId === activeSessionId &&
-            update?.sessionUpdate === "usage_update"
-          )
+          if (!acceptingUsage || message.params?.sessionId !== activeSessionId)
+            continue;
+          if (update?.sessionUpdate === "usage_update")
             contextUsage =
               Number.isSafeInteger(update.used) &&
               update.used >= 0 &&
@@ -202,6 +260,29 @@ export async function runAcp(
               update.size > 0
                 ? { used: update.used, size: update.size }
                 : undefined;
+          else if (update?.sessionUpdate === "agent_message_chunk") {
+            responseSeen ||= hasResponseContent(update.content);
+            if (
+              update.content?.type === "text" &&
+              typeof update.content.text === "string"
+            ) {
+              const text = responseText + update.content.text;
+              responseTruncated ||= text.length > DIAGNOSTIC_LIMIT;
+              responseText = text.slice(0, DIAGNOSTIC_LIMIT);
+            }
+          } else if (
+            typeof update?.toolCallId === "string" &&
+            update.toolCallId &&
+            (update.sessionUpdate === "tool_call" ||
+              (update.sessionUpdate === "tool_call_update" &&
+                promptTools.has(update.toolCallId)))
+          ) {
+            promptTools.add(update.toolCallId);
+            // A tool failure can be handled by the agent; it is not evidence
+            // of failed generation. Pending calls alone prove no completion.
+            if (update.status === "completed" || update.status === "failed")
+              toolOutcomeSeen = true;
+          }
         } else if (!message.method) {
           const item = pending.get(message.id);
           if (!item) throw Error();
@@ -209,7 +290,14 @@ export async function runAcp(
           // Close the usage window in the parser: later frames in this same
           // stdout chunk must not replace the completed prompt's occupancy.
           if (message.id === promptRequestId) acceptingUsage = false;
-          if (message.error) item.reject(Error("ANTIGRAVITY_PROTOCOL_ERROR"));
+          if (message.error)
+            item.reject(
+              Error(
+                message.id === promptRequestId
+                  ? "ANTIGRAVITY_TURN_FAILED"
+                  : "ANTIGRAVITY_PROTOCOL_ERROR",
+              ),
+            );
           else if (message.result && typeof message.result === "object")
             item.resolve(message.result);
           else {
@@ -231,12 +319,55 @@ export async function runAcp(
       if (method === "session/prompt") {
         promptRequestId = id;
         acceptingUsage = true;
+        acceptingDiagnostics = true;
         contextUsage = undefined;
+        responseSeen = false;
+        toolOutcomeSeen = false;
+        responseText = "";
+        responseTruncated = false;
+        promptTools.clear();
       }
       child.stdin?.write(
         JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n",
       );
     });
+  /** @param {any} result */
+  const checkPrompt = (result) => {
+    if (closed || result.stopReason !== "end_turn")
+      throw Error("ANTIGRAVITY_PROTOCOL_ERROR");
+    // end_turn closes a prompt; it does not prove an inference succeeded.
+    // Never manufacture the supervisor's DONE response for an empty/error turn.
+    if (
+      generationFailed ||
+      (!responseSeen && !toolOutcomeSeen) ||
+      (!responseTruncated && isLocationRefusal(responseText))
+    )
+      throw Error("ANTIGRAVITY_TURN_FAILED");
+  };
+  const finishWorker = async () => {
+    // stderr and stdout have no shared ordering. Drain both pipes after the
+    // owned CLI stops before certifying success, including late fatal logs.
+    draining = true;
+    child.stdin?.end();
+    stop();
+    /** @type {NodeJS.Timeout | undefined} */
+    let drainTimer;
+    try {
+      await Promise.race([
+        drained,
+        new Promise((_, reject) => {
+          drainTimer = setTimeout(
+            () => reject(Error("ANTIGRAVITY_PROTOCOL_ERROR")),
+            10000,
+          );
+        }),
+      ]);
+    } finally {
+      clearTimeout(drainTimer);
+    }
+    if (closed) throw Error("ANTIGRAVITY_PROTOCOL_ERROR");
+    if (generationFailed) throw Error("ANTIGRAVITY_TURN_FAILED");
+  };
   const timer = setTimeout(fail, 660000);
   try {
     const init = await request("initialize", {
@@ -311,13 +442,13 @@ export async function runAcp(
         ]),
       ],
     });
-    if (closed || result.stopReason !== "end_turn")
-      throw Error("ANTIGRAVITY_PROTOCOL_ERROR");
+    checkPrompt(result);
     // Retain capacity for one screenshot and up to two video batches.
     // Either tool can be called during any earlier media continuation.
     const maxVideoBatches = options.videoFrames ? 2 : 0;
     const maxBatches = maxVideoBatches + Number(Boolean(options.desktopScreen));
     let screenDelivered = false;
+    let screenReceipt = "";
     let videoBatches = 0;
     for (let i = 0; i < maxBatches; i++) {
       const video =
@@ -355,10 +486,11 @@ export async function runAcp(
         sessionId: id,
         prompt: parts,
       });
-      if (closed || result.stopReason !== "end_turn")
-        throw Error("ANTIGRAVITY_PROTOCOL_ERROR");
-      if (frame) await ackDesktopFrame(frame.receiptId).catch(() => {});
+      checkPrompt(result);
+      if (frame) screenReceipt = frame.receiptId;
     }
+    await finishWorker();
+    if (screenReceipt) await ackDesktopFrame(screenReceipt).catch(() => {});
     // Only session usage_update describes current occupancy. Prompt-result
     // usage sums inferences and must never substitute for missing telemetry.
     emit({
@@ -375,6 +507,21 @@ export async function runAcp(
       event: "result",
       result: { conversation_id: id, status: "SUCCESS" },
     });
+  } catch (error) {
+    if (
+      !closed &&
+      error instanceof Error &&
+      error.message === "ANTIGRAVITY_TURN_FAILED"
+    )
+      emit({
+        event: "result",
+        result: {
+          conversation_id: activeSessionId,
+          status: "ERROR",
+          error: "ANTIGRAVITY_TURN_FAILED",
+        },
+      });
+    throw error;
   } finally {
     clearTimeout(timer);
     child.stdin?.end();
@@ -401,7 +548,11 @@ async function main() {
   );
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)
-  main().catch(() => {
-    process.stderr.write("ANTIGRAVITY_PROTOCOL_ERROR\n");
+  main().catch((error) => {
+    process.stderr.write(
+      error instanceof Error && error.message === "ANTIGRAVITY_TURN_FAILED"
+        ? "ANTIGRAVITY_TURN_FAILED\n"
+        : "ANTIGRAVITY_PROTOCOL_ERROR\n",
+    );
     process.exitCode = 1;
   });

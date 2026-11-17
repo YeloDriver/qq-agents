@@ -1,11 +1,40 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import path from "node:path";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { fileURLToPath } from "node:url";
 import { temp } from "./helpers.mjs";
+
+function get(url, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const request = http.get(url, { headers }, (response) => {
+      const chunks = [];
+      let size = 0;
+      response.on("data", (chunk) => {
+        size += chunk.length;
+        if (size > 1024 * 1024) {
+          response.destroy(new Error("HTTP response exceeded 1 MiB"));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      response.on("error", reject);
+      response.on("end", () =>
+        resolve({
+          status: response.statusCode,
+          body: Buffer.concat(chunks).toString("utf8"),
+        }),
+      );
+    });
+    request.on("error", reject);
+    request.setTimeout(15000, () =>
+      request.destroy(new Error("HTTP request timed out")),
+    );
+  });
+}
 
 test(
   "the packed application starts without examples, preserves existing config, and shuts down cleanly",
@@ -84,20 +113,21 @@ test(
       const token = fs
         .readFileSync(path.join(data, "admin-token"), "utf8")
         .trim();
-      const response = await fetch(url + "/api/status", {
-        headers: { "x-admin-token": token },
+      // Fetch rejects some OS-assigned ports even though the local server accepts them.
+      const response = await get(url + "/api/status", {
+        "x-admin-token": token,
       });
       assert.equal(response.status, 200);
-      const status = await response.json();
+      const status = JSON.parse(response.body);
       assert.equal(status.mode, "isolated");
       assert.equal(status.globalPaused, true);
       assert(status.connections.every((c) => !c.connected));
-      assert.equal((await fetch(url)).status, 200);
-      const desktop = await fetch(url + "/api/desktop-home", {
-        headers: { "x-admin-token": token },
+      assert.equal((await get(url)).status, 200);
+      const desktop = await get(url + "/api/desktop-home", {
+        "x-admin-token": token,
       });
       assert.equal(desktop.status, 200);
-      assert.deepEqual(await desktop.json(), {
+      assert.deepEqual(JSON.parse(desktop.body), {
         enabled: false,
         canLaunch: ["darwin", "win32"].includes(process.platform),
         window: "idle",

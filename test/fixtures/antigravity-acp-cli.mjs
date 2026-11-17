@@ -39,7 +39,19 @@ function finishPrompt() {
   };
   saveRecord();
   if (mode === "protocol-failure") send({ id: promptId, result: null });
-  else send({ id: promptId, result: { stopReason: "end_turn" } });
+  else {
+    send({
+      method: "session/update",
+      params: {
+        sessionId: "11111111-1111-4111-8111-111111111111",
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Synthetic response" },
+        },
+      },
+    });
+    send({ id: promptId, result: { stopReason: "end_turn" } });
+  }
   promptId = undefined;
 }
 

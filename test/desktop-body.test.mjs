@@ -8,7 +8,7 @@ import {
   DesktopBodyClient,
   bodyDestination,
 } from "../desktop/home/body-client.mjs";
-import { config, fixture } from "./helpers.mjs";
+import { config, fixture, listenForFetch } from "./helpers.mjs";
 
 const tick = () => new Promise(setImmediate);
 const move = { type: "move", target: "door", requestId: "move-1" };
@@ -42,7 +42,7 @@ async function setup(
   const token = randomBytes(32).toString("hex");
   const app = createServer({ runtime, token, allowLive: true });
   t.after(() => app.close());
-  const base = `http://127.0.0.1:${await app.listen()}/api/desktop-home/`;
+  const base = `http://127.0.0.1:${await listenForFetch(app)}/api/desktop-home/`;
   const post = (endpoint, input, key = desktopToken(token)) =>
     fetch(base + endpoint, {
       method: "POST",

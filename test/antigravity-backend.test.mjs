@@ -26,7 +26,10 @@ import { AntigravityMedia } from "../src/backends/antigravity-media.mjs";
 import { mediaLease, mediaSubmitted } from "../src/tools/media-lease.mjs";
 import { colorGrid } from "../scripts/fixtures/antigravity-media.mjs";
 import { registry } from "../src/tools/registry.mjs";
-import { SessionPreparationFailure } from "../src/backends/turn-failure.mjs";
+import {
+  runWithRecovery,
+  SessionPreparationFailure,
+} from "../src/backends/turn-failure.mjs";
 
 const fixture = fileURLToPath(
   new URL("./antigravity-fixture.mjs", import.meta.url),
@@ -627,6 +630,95 @@ test("Antigravity rejects an explicit SUCCESS result with no completed response"
   );
   assert.equal(fixture.sessions.at(-1), null);
   assert.equal(fixture.launches.length, 1);
+});
+
+test("ACP ERROR terminal is trusted as a failure and does not resubmit its prompt", async (t) => {
+  const fixture = setup(t, "success", temp(t), {
+    fakeChild: true,
+    cliProtocol: "acp",
+  });
+  const sessionId = "00000000-0000-4000-8000-000000000321";
+  let markFirstSubmitted;
+  const firstSubmitted = new Promise((resolve) => {
+    markFirstSubmitted = resolve;
+  });
+  const firstRun = fixture.backend.run({
+    ...fixture.params,
+    onInputSubmitted: markFirstSubmitted,
+  });
+  await firstSubmitted;
+  const firstChild = fixture.launches[0].child;
+  await firstChild.inputReady;
+  firstChild.emitFrames(...successfulFrames(sessionId));
+  firstChild.closeWith(0);
+  await firstRun;
+
+  const session = fixture.sessions.at(-1);
+  const native = path.join(fixture.backend.profile, "cli", "conversations");
+  fs.mkdirSync(native, { recursive: true });
+  fs.writeFileSync(path.join(native, sessionId + ".db"), "synthetic session");
+
+  const diagnostics = [];
+  let markSecondSubmitted;
+  const secondSubmitted = new Promise((resolve) => {
+    markSecondSubmitted = resolve;
+  });
+  const run = runWithRecovery(fixture.backend, {
+    ...fixture.params,
+    session,
+    onDiagnostic: (event) => diagnostics.push(event),
+    onInputSubmitted: markSecondSubmitted,
+  });
+  await secondSubmitted;
+  const secondChild = fixture.launches[1].child;
+  const input = await secondChild.inputReady;
+  assert.equal(input.event, "user");
+  secondChild.emitFrames(
+    {
+      event: "init",
+      conversation_id: sessionId,
+      init: { agent: "qq-agents-fixture" },
+    },
+    {
+      event: "result",
+      result: {
+        status: "ERROR",
+        conversation_id: sessionId,
+        error: "ANTIGRAVITY_TURN_FAILED",
+      },
+    },
+  );
+  secondChild.closeWith(0);
+
+  await assert.rejects(run, (error) => {
+    assert.equal(error.message, "ANTIGRAVITY_TURN_FAILED");
+    assert.equal(error.category, "unknown");
+    assert.equal(error.recoverable, false);
+    assert.equal(error.sessionReusable, false);
+    return true;
+  });
+
+  assert.equal(fixture.launches.length, 2, "no recovery attempt was launched");
+  assert.equal(
+    secondChild.inputs.filter(({ event }) => event === "user").length,
+    1,
+    "the failed ACP turn received its prompt once",
+  );
+  assert(
+    diagnostics.some(
+      (event) =>
+        event.origin === "terminal" &&
+        event.terminalStatus === "ERROR" &&
+        event.trustedTerminal === true,
+    ),
+  );
+  assert(
+    diagnostics.some(
+      (event) =>
+        event.origin === "finalization" && event.backendOutcome === "failed",
+    ),
+  );
+  assertSafeDiagnostics(diagnostics);
 });
 
 test("Antigravity keeps trusted success after stdin EPIPE and retires the session", async (t) => {

@@ -25,7 +25,14 @@ const options = {
 };
 function fake(
   overrides = {},
-  { beforePrompt = [], duringPrompt = [], afterPrompt = [] } = {},
+  {
+    beforePrompt = [],
+    duringPrompt = [],
+    afterPrompt = [],
+    responseUpdates = [messageUpdate(id, "Synthetic response")],
+    duringStderr = [],
+    shutdownStderr = [],
+  } = {},
 ) {
   const calls = [],
     replies = [];
@@ -43,6 +50,10 @@ function fake(
     child.stderr = new PassThrough();
     child.kill = () => {
       killed = true;
+      for (const chunk of shutdownStderr) child.stderr.write(chunk);
+      child.stderr.end();
+      child.stdout.end();
+      queueMicrotask(() => child.emit("close", 0, null));
       return true;
     };
     child.stdin = new Writable({
@@ -79,6 +90,7 @@ function fake(
           : defaults[msg.method];
         queueMicrotask(() => {
           if (msg.method === "session/prompt") {
+            for (const chunk of duringStderr) child.stderr.write(chunk);
             const reply =
               typeof result === "string"
                 ? result
@@ -102,6 +114,9 @@ function fake(
                 method: "fs/read_text_file",
                 params: { path: "private" },
               },
+              ...(typeof responseUpdates === "function"
+                ? responseUpdates(msg, calls)
+                : responseUpdates),
               ...duringPrompt,
               reply,
               ...afterPrompt,
@@ -144,6 +159,301 @@ function usageUpdate(sessionId, used, size) {
     },
   };
 }
+function messageUpdate(sessionId, text, sessionUpdate = "agent_message_chunk") {
+  return {
+    jsonrpc: "2.0",
+    method: "session/update",
+    params: {
+      sessionId,
+      update: { sessionUpdate, content: { type: "text", text } },
+    },
+  };
+}
+function toolUpdate(
+  sessionId,
+  status,
+  sessionUpdate = "tool_call",
+  toolCallId = "synthetic-tool",
+) {
+  return {
+    jsonrpc: "2.0",
+    method: "session/update",
+    params: { sessionId, update: { sessionUpdate, toolCallId, status } },
+  };
+}
+const locationRefusal =
+  "FAILED_PRECONDITION (code 400): User location is not supported for the API use.";
+for (const [name, notifications] of [
+  ["empty response", []],
+  [
+    "thoughts only",
+    [messageUpdate(id, "Synthetic thought", "agent_thought_chunk")],
+  ],
+  ["whitespace only", [messageUpdate(id, " \n\t")]],
+  [
+    "empty content block",
+    [
+      {
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: id,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "image", data: "" },
+          },
+        },
+      },
+    ],
+  ],
+  ["usage only", [usageUpdate(id, 100, 1000)]],
+  [
+    "another session",
+    [messageUpdate("22222222-2222-4222-8222-222222222222", "Other response")],
+  ],
+  ["unfinished tool", [toolUpdate(id, "in_progress")]],
+  [
+    "unmatched tool update",
+    [toolUpdate(id, "completed", "tool_call_update", "old-tool")],
+  ],
+  [
+    "standalone provider refusal",
+    [
+      messageUpdate(id, locationRefusal.slice(0, 30)),
+      messageUpdate(id, locationRefusal.slice(30)),
+    ],
+  ],
+])
+  test(`ACP rejects ${name} followed by end_turn as a failed generation`, async () => {
+    const f = fake({}, { responseUpdates: notifications }),
+      events = [];
+    await assert.rejects(
+      runAcp(
+        options,
+        "private synthetic prompt",
+        (e) => events.push(e),
+        f.launch,
+      ),
+      /^Error: ANTIGRAVITY_TURN_FAILED$/,
+    );
+    assert.deepEqual(events.at(-1), {
+      event: "result",
+      result: {
+        conversation_id: id,
+        status: "ERROR",
+        error: "ANTIGRAVITY_TURN_FAILED",
+      },
+    });
+    assert(!events.some((e) => e.event === "step_update"));
+    assert(!JSON.stringify(events).includes(locationRefusal));
+    assert(f.killed());
+  });
+test("ACP does not borrow response evidence from session replay or trailing updates", async () => {
+  const f = fake(
+      {},
+      {
+        responseUpdates: [],
+        beforePrompt: [
+          messageUpdate(id, "Old response"),
+          toolUpdate(id, "completed"),
+        ],
+        afterPrompt: [
+          messageUpdate(id, "Late response"),
+          toolUpdate(id, "completed"),
+        ],
+      },
+    ),
+    events = [];
+  await assert.rejects(
+    runAcp(options, "prompt", (e) => events.push(e), f.launch),
+    /^Error: ANTIGRAVITY_TURN_FAILED$/,
+  );
+  assert.equal(events.at(-1).result.status, "ERROR");
+});
+for (const status of ["completed", "failed"])
+  test(`ACP accepts a finished tool-only response with status ${status}`, async () => {
+    const f = fake(
+        {},
+        {
+          responseUpdates: [
+            toolUpdate(id, "in_progress"),
+            toolUpdate(id, status, "tool_call_update"),
+          ],
+        },
+      ),
+      events = [];
+    await runAcp(options, "prompt", (e) => events.push(e), f.launch);
+    assert.equal(events.at(-1).result.status, "SUCCESS");
+  });
+test("ACP preserves ordinary prose about a provider error and harmless stderr warnings", async () => {
+  const f = fake(
+      {},
+      {
+        responseUpdates: [
+          messageUpdate(
+            id,
+            `The diagnostic was ${locationRefusal} It is being investigated.`,
+          ),
+        ],
+        duringStderr: [
+          "You are not logged into Antigravity\n",
+          "Synthetic warning about FAILED_PRECONDITION\n",
+        ],
+      },
+    ),
+    events = [];
+  await runAcp(options, "prompt", (e) => events.push(e), f.launch);
+  assert.equal(events.at(-1).result.status, "SUCCESS");
+});
+for (const content of [
+  { type: "image", mimeType: "image/png", data: "synthetic" },
+  {
+    type: "resource_link",
+    uri: "synthetic://response",
+    name: "Synthetic response",
+  },
+])
+  test(`ACP accepts a non-text ${content.type} response without requiring a QQ tool`, async () => {
+    const f = fake(
+        {},
+        {
+          responseUpdates: [
+            {
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: id,
+                update: { sessionUpdate: "agent_message_chunk", content },
+              },
+            },
+          ],
+        },
+      ),
+      events = [];
+    await runAcp(options, "prompt", (e) => events.push(e), f.launch);
+    assert.equal(events.at(-1).result.status, "SUCCESS");
+  });
+test("ACP fatal native generation diagnostics override earlier response and tool activity", async () => {
+  const f = fake(
+      {},
+      {
+        duringPrompt: [toolUpdate(id, "completed")],
+        duringStderr: [
+          "E1117 12:23:50.155489     516 errorreport.go:273] agent executor error: generating and exec",
+          `uting: ${locationRefusal}\n`,
+        ],
+      },
+    ),
+    events = [];
+  await assert.rejects(
+    runAcp(options, "private prompt", (e) => events.push(e), f.launch),
+    /^Error: ANTIGRAVITY_TURN_FAILED$/,
+  );
+  assert.equal(events.at(-1).result.status, "ERROR");
+  assert(!JSON.stringify(events).includes(locationRefusal));
+});
+test("ACP drains late stderr before certifying a normal end_turn as success", async () => {
+  const f = fake(
+      {},
+      {
+        shutdownStderr: [
+          `E1117 12:23:50.155489     516 errorreport.go:273] agent executor error: generating and executing: ${locationRefusal}\n`,
+        ],
+      },
+    ),
+    events = [];
+  await assert.rejects(
+    runAcp(options, "private prompt", (e) => events.push(e), f.launch),
+    /^Error: ANTIGRAVITY_TURN_FAILED$/,
+  );
+  assert.equal(events.at(-1).result.status, "ERROR");
+  assert(!events.some((e) => e.event === "step_update"));
+  assert(!JSON.stringify(events).includes(locationRefusal));
+});
+test("ACP never acknowledges a screenshot when a fatal diagnostic arrives during shutdown", async () => {
+  const f = fake(
+      {},
+      {
+        shutdownStderr: [
+          `agent executor error: generating and executing: ${locationRefusal}\n`,
+        ],
+      },
+    ),
+    events = [],
+    acknowledged = [];
+  await assert.rejects(
+    runAcp(
+      { ...options, desktopScreen: true },
+      "prompt",
+      (e) => events.push(e),
+      f.launch,
+      [],
+      async () => ({
+        image: { type: "image", mimeType: "image/jpeg", data: "synthetic" },
+        receiptId: "synthetic-receipt",
+      }),
+      undefined,
+      async (receipt) => acknowledged.push(receipt),
+    ),
+    /^Error: ANTIGRAVITY_TURN_FAILED$/,
+  );
+  assert.deepEqual(acknowledged, []);
+  assert.equal(events.at(-1).result.status, "ERROR");
+});
+test("ACP reports structured prompt rejection as a sanitized failed terminal", async () => {
+  const f = fake({
+      "session/prompt": {
+        error: {
+          code: -32603,
+          message: locationRefusal,
+          data: { private: "synthetic secret" },
+        },
+      },
+    }),
+    events = [];
+  await assert.rejects(
+    runAcp(options, "prompt", (e) => events.push(e), f.launch),
+    /^Error: ANTIGRAVITY_TURN_FAILED$/,
+  );
+  assert.equal(events.at(-1).result.status, "ERROR");
+  assert(!JSON.stringify(events).includes("synthetic secret"));
+  assert(!events.some((e) => e.event === "step_update"));
+});
+test("ACP requires fresh response evidence for a screenshot continuation before acknowledgement", async () => {
+  const f = fake(
+      {},
+      {
+        responseUpdates: (_msg, calls) =>
+          calls.filter((call) => call.method === "session/prompt").length === 1
+            ? [messageUpdate(id, "Initial response")]
+            : [],
+      },
+    ),
+    events = [],
+    acknowledged = [];
+  await assert.rejects(
+    runAcp(
+      { ...options, desktopScreen: true },
+      "prompt",
+      (e) => events.push(e),
+      f.launch,
+      [],
+      async () => ({
+        image: { type: "image", mimeType: "image/jpeg", data: "synthetic" },
+        receiptId: "synthetic-receipt",
+      }),
+      undefined,
+      async (receipt) => acknowledged.push(receipt),
+    ),
+    /^Error: ANTIGRAVITY_TURN_FAILED$/,
+  );
+  assert.deepEqual(acknowledged, []);
+  assert.equal(events.at(-1).result.status, "ERROR");
+  assert.equal(
+    f.calls.filter((call) => call.method === "session/prompt").length,
+    2,
+  );
+});
 test("ACP preserves the terminal contract, refuses client capabilities, and avoids cumulative occupancy", async () => {
   const f = fake(),
     events = [];
