@@ -10,12 +10,19 @@ export function sessionReference(session) {
     ...(typeof session.backend === "string"
       ? { backend: session.backend.slice(0, 64) }
       : {}),
-    ...(session.backend === "antigravity" &&
-    typeof session.nativeSignature === "string" &&
-    /^antigravity-tools-v3:contract-v[23]:[a-f0-9]{64}$/.test(
-      session.nativeSignature,
-    )
+    ...(typeof session.nativeSignature === "string" &&
+    ((session.backend === "antigravity" &&
+      /^antigravity-tools-v3:contract-v[23]:[a-f0-9]{64}$/.test(
+        session.nativeSignature,
+      )) ||
+      (session.backend === "codex" &&
+        ["desktop-screen-direct", "desktop-screen-flat"].includes(
+          session.nativeSignature,
+        )))
       ? { nativeSignature: session.nativeSignature }
+      : {}),
+    ...(session.backend === "dsh" && session.dshStreamUnverified === true
+      ? { dshStreamUnverified: true }
       : {}),
     ...(typeof session.signature === "string"
       ? { signature: session.signature.slice(0, 128) }
@@ -46,6 +53,97 @@ function patchTurn(memory, id, patch) {
   const row = turnRecord(memory, id);
   if (row)
     memory.identity.put("model_turns", { ...JSON.parse(row.value), ...patch });
+}
+export function recordMemoryRecall(memory, id, route, details) {
+  const row = turnRecord(memory, id);
+  if (!row) return;
+  const turn = JSON.parse(row.value);
+  const recall = turn.memoryRecall || {};
+  memory.identity.put("model_turns", {
+    ...turn,
+    memoryRecall: { ...recall, [route]: { ...recall[route], ...details } },
+  });
+}
+const recallReasons = new Set([
+  "no-live-cue",
+  "no-owner-input",
+  "cue-not-found",
+  "explicit-reference",
+  "ambiguous",
+  "past-reference",
+  "no-cue",
+  "tool",
+  "local-familiarity",
+  "local-semantic",
+]);
+const recallStatuses = new Set([
+  "skipped",
+  "running",
+  "matched",
+  "empty",
+  "withheld",
+  "no-cue",
+  "timeout",
+  "busy",
+  "denied",
+  "stale",
+  "cancelled",
+  "unavailable",
+  "no-result",
+]);
+
+const semanticStatuses = new Set([
+  "matched",
+  "empty",
+  "no-cue",
+  "warming",
+  "timeout",
+  "unavailable",
+  "cancelled",
+]);
+
+export function memoryRecallDiagnostic(
+  turn,
+  { includeContribution = false } = {},
+) {
+  const entries = ["familiarity", "opening", "active"].flatMap((route) => {
+    const value = turn?.memoryRecall?.[route];
+    if (!recallReasons.has(value?.reason) || !recallStatuses.has(value?.status))
+      return [];
+    const count = (n, max) =>
+      Number.isSafeInteger(n) && n >= 0 ? Math.min(n, max) : 0;
+    return [
+      [
+        route,
+        {
+          reason: value.reason,
+          status: value.status,
+          matched: count(value.matched, route === "familiarity" ? 62 : 2),
+          presented: count(value.presented, 2),
+          waitMs: count(value.waitMs, 60000),
+          ...(route === "familiarity" && { checked: count(value.checked, 31) }),
+          ...(includeContribution &&
+            value.status === "matched" &&
+            count(value.presented, 2) > 0 &&
+            typeof value.contribution === "string" &&
+            value.contribution.trim() && {
+              contribution: value.contribution.slice(0, 80),
+            }),
+          ...(semanticStatuses.has(value.semantic?.status) && {
+            semantic: {
+              status: value.semantic.status,
+              candidates: count(value.semantic.candidates, 12),
+              waitMs: count(value.semantic.waitMs, 60000),
+            },
+          }),
+          ...(Number.isSafeInteger(value.agentMs) && {
+            agentMs: count(value.agentMs, 60000),
+          }),
+        },
+      ],
+    ];
+  });
+  return entries.length ? Object.fromEntries(entries) : undefined;
 }
 const diagnosticFields = {
   origin: new Set([

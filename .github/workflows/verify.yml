@@ -28,8 +28,8 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    # Windows filesystem-heavy tests can exceed 15 minutes on slower runners.
-    timeout-minutes: ${{ matrix.os == 'windows-latest' && 25 || 15 }}
+    # Slower Windows runners can spend over 25 minutes on the full filesystem-heavy suite.
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 35 || 15 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -40,10 +40,12 @@ jobs:
         if: runner.os == 'Linux'
         timeout-minutes: 6
         run: |
-          # Hosted runners prefer Azure through this mirror list; use Ubuntu's HTTPS archives.
-          # Preserve the source suites, components and Signed-By verification.
+          # Prefer the independent mirror so DNS failures do not delay every index.
           test -f /etc/apt/apt-mirrors.txt
-          printf 'https://archive.ubuntu.com/ubuntu/\tpriority:1\nhttps://security.ubuntu.com/ubuntu/\tpriority:2\n' | sudo tee /etc/apt/apt-mirrors.txt
+          printf '%s\tpriority:%s\n' \
+            https://mirrors.mit.edu/ubuntu/ 1 \
+            https://archive.ubuntu.com/ubuntu/ 2 \
+            https://security.ubuntu.com/ubuntu/ 3 | sudo tee /etc/apt/apt-mirrors.txt
           apt_options=(-o Acquire::Retries=1 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15)
           sudo apt-get "${apt_options[@]}" -o APT::Update::Error-Mode=any update
           sudo apt-get "${apt_options[@]}" install -y --no-install-recommends ffmpeg
@@ -70,6 +72,32 @@ jobs:
           ffmpeg -version | Select-Object -First 1
           ffprobe -version | Select-Object -First 1
       - run: npm ci
+      - name: Smoke-test Windows native drag and technical window coverage
+        if: runner.os == 'Windows'
+        timeout-minutes: 6
+        shell: pwsh
+        run: |
+          & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File test/fixtures/desktop-drop-pointer.ps1 -Probe
+          if ($LASTEXITCODE -ne 0) { throw 'Native desktop drag requires an interactive Windows desktop.' }
+          # Unpack the pinned Windows binary explicitly. The npm package installs it lazily.
+          $version = '45.3.0'
+          $asset = "electron-v$version-win32-x64.zip"
+          $archive = Join-Path $env:RUNNER_TEMP $asset
+          $electronDir = Join-Path $env:RUNNER_TEMP 'qq-agents-electron-smoke'
+          $ProgressPreference = 'SilentlyContinue'
+          Invoke-WebRequest -Uri "https://github.com/electron/electron/releases/download/v$version/$asset" -OutFile $archive -TimeoutSec 150 -MaximumRetryCount 2 -RetryIntervalSec 3
+          $expected = 'b43b532e712a4323f4224627b73808a039c9769fdf7ba1dbc3cb49c1dbfa350b'
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $expected) { throw 'Electron package checksum mismatch' }
+          Expand-Archive -LiteralPath $archive -DestinationPath $electronDir
+          $env:QQ_TEST_ELECTRON = Join-Path $electronDir 'electron.exe'
+          if (-not (Test-Path $env:QQ_TEST_ELECTRON)) { throw 'Pinned Electron executable is missing.' }
+          node --test --test-timeout=120000 test/desktop-home-native-drop.browser.mjs
+          if ($LASTEXITCODE -ne 0) { throw "Native desktop drag smoke failed: $LASTEXITCODE" }
+          node --test --test-timeout=120000 test/desktop-home-windows-coverage.browser.mjs
+          if ($LASTEXITCODE -ne 0) { throw "Windows window coverage probe failed: $LASTEXITCODE" }
+      - name: Compile the macOS capture helper
+        if: runner.os == 'macOS'
+        run: swiftc desktop/home/macos-window-frame.swift -o "$RUNNER_TEMP/desktop-home-window-frame"
       - name: Set public CI commit identity for privacy checks
         run: |
           git config user.name 'github-actions[bot]'
@@ -105,3 +133,15 @@ jobs:
           test "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: 192.0.2.1:3210' http://127.0.0.1:3210/api/status)" = 403
       - if: failure()
         run: docker logs qq-agents-ci
+      - name: Build and start the pinned NapCat gateway with an empty profile
+        env:
+          WEBUI_TOKEN: ci-napcat-webui-test
+        run: |
+          docker build -f Dockerfile.napcat -t qq-agents-napcat:ci .
+          docker run -d --init --name napcat-ci --network none --env WEBUI_TOKEN qq-agents-napcat:ci
+          for i in $(seq 1 45); do
+            if docker exec napcat-ci curl -fsS http://127.0.0.1:6099/webui/ >/dev/null 2>&1; then exit 0; fi
+            sleep 1
+          done
+          docker logs napcat-ci
+          exit 1

@@ -52,6 +52,7 @@ const AGENT_TOOL_GROUPS = [
     desc: "回忆过去的经历、翻阅聊天记录、写日记。",
     tools: {
       memory_search: "检索经历与日记",
+      memory_recall: "主动回想",
       memory_related: "查看引用与撤回关系",
       memory_read: "展开记录原文",
       conversation_read: "按会话翻阅聊天记录",
@@ -130,6 +131,7 @@ const AGENT_TOOL_GROUPS = [
     desc: "读取公开网页、截图、只读社交平台内容，以及管理员允许的外部工具。",
     tools: {
       web_fetch: "读取公开网页",
+      video_read: "视频概览与回看",
       web_screenshot: "网页截图",
       app_screenshot: "已浏览 App 页面截图",
       social_search: "社交平台搜索",
@@ -194,6 +196,7 @@ const AGENT_TOOL_GROUPS = [
       subject_inbox_submit: "递交会话提议",
       subject_inbox_list: "查看会话提议",
       subject_inbox_decide: "处理会话提议",
+      subject_next_wake: "一次性空闲唤醒",
       subject_rest: "自主休息",
     },
   },
@@ -219,12 +222,28 @@ const AGENT_TOOL_GROUPS = [
     },
   },
   {
+    id: "desktop-local",
+    builtin: true,
+    builtinLabel: "由桌面小窝设置与现场授权控制",
+    title: "桌面小窝本机工具",
+    desc: "按角色开启桌宠控制。看屏、窗口与网页工具另在本机桌面聊天面板授权。",
+    tools: {
+      desktop_screen_view: "查看管理员选定的桌面窗口或显示器",
+      desktop_native_control: "操作管理员选定的本机窗口",
+      desktop_browser_control: "操作独立网页会话",
+      desktop_body_control: "移动和控制自己的桌宠",
+    },
+  },
+  {
     id: "home",
     builtin: true,
     builtinLabel: "由本角色的小窝开关控制",
     title: "纸页小窝",
     desc: "默认关闭。启用后所有会话可读自己的展示，只有主人格可布置；文字发布需要另开发布开关。",
     tools: {
+      desktop_visit_request: "申请桌面来访",
+      desktop_invitation_decide: "决定是否赴桌面邀请",
+      desktop_room_history: "回看桌面公开对话",
       room_intent_submit: "递交自己的小窝提议",
       room_intent_list: "查看自己的小窝提议",
       room_intent_resolve: "主人格处理小窝提议",
@@ -403,9 +422,38 @@ const agentForm = {
         row.effort || "",
         this.effortOptions(backend, row.effort),
       ) +
+      this.dshEffortField(row, backend, "qq", "qqEffort", "QQ 对话思考强度") +
+      this.dshEffortField(
+        row,
+        backend,
+        "subject",
+        "subjectEffort",
+        "主人格思考强度",
+      ) +
       `<div class="agent-models"><button type="button" class="ghost" data-models ${disabledAttr(this.modelsOff(row, row.backendId))}>读取可用模型</button><span class="hint" data-models-hint>${esc(this.modelsHint(row, backend))}</span></div>` +
       check("paused", "保持角色暂停", row.paused) +
       "<h3>聊天范围</h3>" +
+      select(
+        "memoryRecall",
+        "记忆 Agent",
+        row.memoryRecall || (row.functionalAgents?.memory ? "" : "auto"),
+        [
+          ...(row.functionalAgents?.memory
+            ? [
+                [
+                  "",
+                  row.functionalAgents.memory.pilot?.groups.length
+                    ? "保留原指定群试点"
+                    : "保留原设置（关闭）",
+                ],
+              ]
+            : []),
+          ["auto", "随主后端（DSH 开启，其他关闭）"],
+          ["enabled", "开启（所有已准入 QQ 会话）"],
+          ["disabled", "关闭"],
+        ],
+      ) +
+      '<p class="hint">群聊按回复批次查证，私聊按需查证。启用需配置独立 DSH 实例，并授权记忆工具。</p>' +
       ids(
         "groups",
         "普通群白名单（私聊模式群在运行设置中统一配置）",
@@ -994,6 +1042,15 @@ const agentForm = {
       options.push([value, `${value}（当前值）`]);
     return options;
   },
+  dshEffortField(row, backend, key, name, label) {
+    const value = row.functionalAgents?.[key]?.effort || "";
+    return select(name, label, value, this.dshEffortOptions(backend, value));
+  },
+  dshEffortOptions(backend, value, levels) {
+    const options = this.effortOptions(backend, value, levels);
+    options[0] = ["", "继承角色的思考强度"];
+    return options;
+  },
   // The catalog is read through the saved role, so it needs one on the
   // backend it was saved with, outside isolated mode.
   modelsOff(row, backendId) {
@@ -1151,6 +1208,10 @@ const agentForm = {
     const backend = root.querySelector('select[name="backendId"]'),
       model = root.querySelector('input[name="model"]'),
       effort = root.querySelector('select[name="effort"]'),
+      dshEfforts = [
+        root.querySelector('select[name="qqEffort"]'),
+        root.querySelector('select[name="subjectEffort"]'),
+      ],
       offers = root.querySelector("#agent-model-list"),
       button = root.querySelector("[data-models]"),
       hint = root.querySelector("[data-models-hint]"),
@@ -1170,10 +1231,21 @@ const agentForm = {
         efforts = catalog?.find((m) => m.id === id)?.efforts;
       return efforts?.length ? efforts : undefined;
     };
+    const refreshEfforts = () => {
+      const b = this.backendOf(backend.value);
+      fill(effort, this.effortOptions(b, effort.value, levels()));
+      for (const field of dshEfforts) {
+        if (!field) continue;
+        field.disabled = b?.type !== "dsh" || !(model.value.trim() || b.model);
+        field.closest("label").hidden = field.disabled;
+        if (!field.disabled)
+          fill(field, this.dshEffortOptions(b, field.value, levels()));
+      }
+    };
     const refresh = () => {
       const b = this.backendOf(backend.value),
         off = this.modelsOff(row, backend.value);
-      fill(effort, this.effortOptions(b, effort.value, levels()));
+      refreshEfforts();
       model.placeholder = this.modelPlaceholder(b);
       const seen = new Set(catalog?.map((m) => m.id));
       offers.innerHTML = this.modelOptions([
@@ -1189,17 +1261,8 @@ const agentForm = {
       refresh();
       fill(tool, this.asrToolOptions(backend.value, row.voice?.asr));
     });
-    model.addEventListener("input", () => {
-      if (catalog)
-        fill(
-          effort,
-          this.effortOptions(
-            this.backendOf(backend.value),
-            effort.value,
-            levels(),
-          ),
-        );
-    });
+    refreshEfforts();
+    model.addEventListener("input", refreshEfforts);
     button.onclick = () =>
       action(async () => {
         const r = await api("/api/models", { agentId: row.id });
@@ -1636,6 +1699,48 @@ const agentForm = {
       ],
       silence: JSON.parse(get("silence") || "[]"),
     };
+    if (f.has("memoryRecall")) {
+      const recall = get("memoryRecall");
+      if (
+        recall &&
+        (recall !== "auto" ||
+          original.memoryRecall ||
+          original.functionalAgents?.memory)
+      )
+        row.memoryRecall = recall;
+      else delete row.memoryRecall;
+    }
+    const definitions = { ...row.functionalAgents };
+    for (const [key, field, kind] of [
+      ["qq", "qqEffort", "qq-dialogue"],
+      ["subject", "subjectEffort", "subject"],
+    ]) {
+      const { effort: previous, ...definition } = definitions[key] || { kind };
+      const value = f.has(field)
+        ? get(field)
+        : row.backendId === original.backendId && row.model === original.model
+          ? previous
+          : undefined;
+      if (value) definitions[key] = { ...definition, effort: value };
+      else if (definitions[key]) definitions[key] = definition;
+    }
+    const memory = definitions.memory;
+    if (memory?.pilot) {
+      const admitted = new Set(allowedGroupIds(row));
+      const { pilot, ...policy } = memory;
+      const groups = pilot.groups.filter((id) => admitted.has(id));
+      // Saving the ordinary allowlist also removes trials in groups it revoked.
+      if (
+        groups.length !== pilot.groups.length ||
+        (!groups.length && !row.memoryRecall)
+      )
+        definitions.memory =
+          groups.length || row.memoryRecall
+            ? { ...policy, pilot: { ...pilot, groups } }
+            : policy;
+    }
+    if (Object.keys(definitions).length) row.functionalAgents = definitions;
+    else delete row.functionalAgents;
     delete row.enabled;
     delete row.toolServers;
     // Keep the compatibility alias unchanged when the displayed value was

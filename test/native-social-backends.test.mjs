@@ -5,9 +5,12 @@ import path from "node:path";
 import { EventEmitter } from "node:events";
 import { PassThrough, Writable } from "node:stream";
 import { runNativeSocial } from "../src/backends/native-social.mjs";
+import { SessionPreparationFailure } from "../src/backends/turn-failure.mjs";
 import { CodexBackend } from "../src/backends/codex.mjs";
 import { DshBackend } from "../src/backends/dsh.mjs";
 import { AntigravityBackend } from "../src/backends/antigravity.mjs";
+import { saveSession } from "../src/core/session-records.mjs";
+import { MemoryStore } from "../src/memory/store.mjs";
 import { config, temp } from "./helpers.mjs";
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
@@ -108,6 +111,31 @@ test("native social denies QQ, filesystem and unknown tools before running", asy
     runNativeSocial({}, { ...socialParams(), budget: {} }, async () => {}),
     /SOCIAL_BACKEND_UNSUPPORTED/,
   );
+});
+
+test("desktop and web social native tools cannot cross surfaces", async () => {
+  const backend = {
+    async run(params) {
+      assert.equal(params.social, true);
+      assert.deepEqual(
+        params.tools.map(({ name }) => name),
+        ["desktop_room_decide"],
+      );
+      await params.beforeInputSubmitted();
+    },
+  };
+  const dispose = async () => {};
+  const params = socialParams();
+  await assert.rejects(
+    runNativeSocial(backend, params, dispose, "desktop"),
+    /SOCIAL_TOOL_DENIED/,
+  );
+  params.tools[0].function.name = "desktop_room_decide";
+  await assert.rejects(
+    runNativeSocial(backend, params, dispose),
+    /SOCIAL_TOOL_DENIED/,
+  );
+  await runNativeSocial(backend, params, dispose, "desktop");
 });
 
 test("setup refusal is uncounted; submitted failure stays failed without replay or consumption", async () => {
@@ -480,8 +508,10 @@ function dshSocialFixture(t, { hold = false } = {}) {
   const client = {
     agentPresets: { list: async () => ok({ presets: [{ id: "qq-unified" }] }) },
     workspace: {
-      create: async () =>
-        ok({ workspace: { workspaceId: "social-workspace" } }),
+      create: async (args) => {
+        calls.push({ name: "workspace", args });
+        return ok({ workspace: { workspaceId: "social-workspace" } });
+      },
     },
     sessions: {
       create: async (args) => {
@@ -846,6 +876,229 @@ test("DSH window continuation uses its existing native session with only the cur
   assert.equal(calls.filter((call) => call.name === "drain").length, 1);
 });
 
+test("DSH desktop invitation and chat share one native session in a desktop workspace", async (t) => {
+  const { backend, calls } = dshSocialFixture(t);
+  const managedContext = {
+    conversation: "@desktop",
+    session: null,
+    saveSession(value) {
+      this.session = value;
+    },
+  };
+  for (const runId of ["invitation", "chat"]) {
+    const params = windowParams(runId);
+    params.tools[0].function.name = "desktop_room_decide";
+    await backend.runDesktop({
+      ...params,
+      managedContext,
+      socialContextToken: "synthetic-desktop-capability-" + runId,
+    });
+  }
+  const workspaces = calls.filter(({ name }) => name === "workspace");
+  assert.equal(workspaces.length, 1);
+  assert.equal(
+    path.basename(path.dirname(workspaces[0].args.path)),
+    "dsh-desktop-workspaces",
+  );
+  assert.equal(path.basename(workspaces[0].args.path), "agent-0-desktop");
+  const created = calls.filter(({ name }) => name === "create");
+  assert.equal(created.length, 1);
+  assert.match(created[0].args.sessionId, /^session-/);
+  const prompts = calls.filter(({ name }) => name === "prompt");
+  assert.equal(prompts.length, 2);
+  assert.equal(prompts[0].args.sessionId, prompts[1].args.sessionId);
+});
+
+test("Codex desktop retains the thread when a role leaves before input", async (t) => {
+  const cfg = config(),
+    rpc = new Rpc();
+  const backend = new CodexBackend(cfg.backends[0], cfg.agents[0], {
+    root: temp(t),
+    rpc,
+  });
+  t.after(() => backend.close());
+  const params = windowParams("desktop-first");
+  params.tools[0].function.name = "desktop_room_decide";
+  const managedContext = {
+    conversation: "@desktop",
+    session: null,
+    saveSession(value) {
+      this.session = value;
+    },
+  };
+  const run = backend.runDesktop({ ...params, managedContext });
+  await tick();
+  rpc.emit("notification", {
+    method: "turn/completed",
+    params: {
+      threadId: "isolated-social-thread",
+      turn: { id: "isolated-social-turn", status: "completed" },
+    },
+  });
+  await run;
+  const session = managedContext.session;
+
+  await assert.rejects(
+    backend.runDesktop({
+      ...params,
+      managedContext,
+      assertCanStart() {
+        if (rpc.calls.some(({ method }) => method === "thread/resume"))
+          throw new SessionPreparationFailure(
+            Error("DESKTOP_VISIT_UNAVAILABLE"),
+          );
+      },
+    }),
+    SessionPreparationFailure,
+  );
+  assert.deepEqual(managedContext.session, session);
+  assert.equal(
+    rpc.calls.filter(({ method }) => method === "turn/start").length,
+    1,
+  );
+  assert.equal(
+    rpc.calls.some(({ method }) => method === "thread/archive"),
+    false,
+  );
+});
+
+test("Codex desktop screen tools bypass code-mode text projection on a compatible app-server", async (t) => {
+  const cfg = config();
+  const rpc = new Rpc();
+  rpc.start = async () => ({ userAgent: "qq_bridge_codex/0.167.0-alpha.4.1" });
+  const responses = [];
+  rpc.respond = (id, result) => responses.push({ id, result });
+  const backend = new CodexBackend(cfg.backends[0], cfg.agents[0], {
+    root: temp(t),
+    rpc,
+  });
+  t.after(() => backend.close());
+  const params = windowParams("desktop-screen");
+  params.tools[0].function.name = "desktop_screen_view";
+  params.tools.push(
+    ...[
+      "desktop_room_decide",
+      "desktop_native_control",
+      "desktop_browser_control",
+    ].map((name) => ({
+      type: "function",
+      function: { name, parameters: { type: "object" } },
+    })),
+  );
+  const image = { type: "image", mimeType: "image/jpeg", data: "AQID" };
+  params.callTool = async () => ({ content: [image] });
+  const run = backend.runDesktop({
+    ...params,
+    managedContext: {
+      conversation: "@desktop",
+      session: null,
+      saveSession() {},
+    },
+  });
+  await tick();
+  await backend.request({
+    id: 1,
+    method: "item/tool/call",
+    params: {
+      threadId: "isolated-social-thread",
+      turnId: "isolated-social-turn",
+      namespace: "qq_desktop_visual",
+      tool: "desktop_screen_view",
+      arguments: {},
+    },
+  });
+  rpc.emit("notification", {
+    method: "turn/completed",
+    params: {
+      threadId: "isolated-social-thread",
+      turn: { id: "isolated-social-turn", status: "completed" },
+    },
+  });
+  await run;
+  const start = rpc.calls.find(({ method }) => method === "thread/start").args;
+  assert.deepEqual(start.config["features.code_mode"], {
+    enabled: false,
+    direct_only_tool_namespaces: ["qq_desktop_visual"],
+  });
+  assert.equal(start.dynamicTools[0].name, "qq_desktop_visual");
+  assert.deepEqual(
+    start.dynamicTools[0].tools.map(({ name }) => name),
+    ["desktop_screen_view"],
+  );
+  assert.deepEqual(
+    start.dynamicTools.map(({ name, type }) => ({ name, type })),
+    [
+      { name: "qq_desktop_visual", type: "namespace" },
+      { name: "desktop_room_decide", type: "function" },
+      { name: "desktop_native_control", type: "function" },
+      { name: "desktop_browser_control", type: "function" },
+    ],
+  );
+  assert.deepEqual(responses[0].result.contentItems, [
+    { type: "inputImage", imageUrl: "data:image/jpeg;base64,AQID" },
+  ]);
+});
+
+for (const [version, nativeSignature] of [
+  ["0.167.0-alpha.4.1", "desktop-screen-direct"],
+  ["0.166.0", "desktop-screen-flat"],
+]) {
+  test(`Codex desktop persists the ${nativeSignature} route and resumes a turn without a screenshot`, async (t) => {
+    const root = temp(t);
+    const cfg = config();
+    const store = new MemoryStore(path.join(root, "memory.sqlite"));
+    t.after(() => store.close());
+    const memory = store.bind(cfg.agents[0].id);
+    const rpc = new Rpc();
+    rpc.start = async () => ({ userAgent: `qq_bridge_codex/${version}` });
+    const backend = new CodexBackend(cfg.backends[0], cfg.agents[0], {
+      root,
+      rpc,
+    });
+    t.after(() => backend.close());
+    for (const turnId of ["desktop-first", "desktop-second"]) {
+      const state = memory.state("@desktop");
+      memory.setState("@desktop", { ...state, lastTurnId: turnId });
+      const params = windowParams(turnId);
+      params.tools[0].function.name = "desktop_screen_view";
+      const run = backend.runDesktop({
+        ...params,
+        managedContext: {
+          conversation: "@desktop",
+          session: state.session,
+          saveSession: (session) =>
+            saveSession(memory, "@desktop", session, {
+              turnId,
+              backendId: cfg.backends[0].id,
+              at: Date.now(),
+            }),
+        },
+      });
+      await tick();
+      rpc.emit("notification", {
+        method: "turn/completed",
+        params: {
+          threadId: "isolated-social-thread",
+          turn: { id: "isolated-social-turn", status: "completed" },
+        },
+      });
+      await run;
+      assert.equal(
+        memory.state("@desktop").session.nativeSignature,
+        nativeSignature,
+      );
+    }
+    assert.equal(
+      rpc.calls.filter(({ method }) => method === "thread/start").length,
+      1,
+    );
+    assert.equal(
+      rpc.calls.filter(({ method }) => method === "thread/resume").length,
+      1,
+    );
+  });
+}
+
 test("Codex window continuation resumes only its own thread and installs the latest tool closure", async (t) => {
   const cfg = config(),
     rpc = new Rpc();
@@ -1021,4 +1274,118 @@ test("native capsules reject a changed window fence without replacing the sessio
   assert.equal(runs, 1);
   assert.equal(disposed, 1);
   assert.equal(backend.socialSessionPool.capsules.size, 0);
+});
+
+for (const type of ["dsh", "codex", "antigravity"]) {
+  test(`${type} desktop private frame and tool results stay in a one-run capsule`, async (t) => {
+    const cfg = config(),
+      root = temp(t),
+      inputs = [],
+      disposed = [];
+    let backend;
+    if (type === "dsh")
+      backend = new DshBackend(
+        { ...cfg.backends[0], preset: "qq-unified" },
+        cfg.agents[0],
+        {
+          root,
+          client: { stopSessionWork: async (id) => disposed.push(id) },
+        },
+      );
+    else if (type === "codex") {
+      const rpc = new Rpc();
+      rpc.request = async (method, args) => {
+        if (method === "thread/archive") disposed.push(args.threadId);
+        return {};
+      };
+      backend = new CodexBackend(cfg.backends[0], cfg.agents[0], { root, rpc });
+    } else
+      backend = new AntigravityBackend(cfg.backends[0], cfg.agents[0], {
+        root,
+      });
+    t.after(() => backend.close());
+    backend.run = async (input) => {
+      inputs.push(input);
+      assert.equal(input.session, null);
+      assert.deepEqual(
+        input.tools.map(({ name }) => name),
+        ["desktop_room_decide"],
+      );
+      await input.beforeInputSubmitted();
+      input.saveSession({ id: `isolated-${inputs.length}` });
+      if (inputs.length === 1)
+        assert.deepEqual(input.inputImages, [
+          {
+            mimeType: "image/jpeg",
+            data: "unique-frame-marker",
+            label: "frame",
+          },
+        ]);
+      else {
+        assert.deepEqual(input.inputImages, []);
+        assert.ok(
+          !JSON.stringify(input.prompt).includes("unique-frame-marker"),
+        );
+        assert.ok(
+          !JSON.stringify(input.prompt).includes("unique-tool-result-marker"),
+        );
+      }
+      if (inputs.length === 1)
+        assert.deepEqual(await input.callTool("desktop_room_decide", {}), {
+          text: "unique-tool-result-marker",
+        });
+      await assert.rejects(input.callTool("qq_send", {}), /SOCIAL_TOOL_DENIED/);
+    };
+    for (let i = 0; i < 2; i++) {
+      const params = socialParams();
+      params.binding.runId = `desktop-isolated-${i}`;
+      params.tools[0].function.name = "desktop_room_decide";
+      params.socialContextToken = "synthetic-desktop-capability-token";
+      params.inputImages = i
+        ? []
+        : [
+            {
+              mimeType: "image/jpeg",
+              data: "unique-frame-marker",
+              label: "frame",
+            },
+          ];
+      params.callTool = async () => ({ text: "unique-tool-result-marker" });
+      await backend.runDesktop(params);
+    }
+    assert.notEqual(inputs[0].conversation, inputs[1].conversation);
+    assert.equal(backend.socialSessionPool.capsules.size, 0);
+    if (type !== "antigravity") assert.equal(disposed.length, 2);
+  });
+}
+
+test("DSH desktop forwards a frame only in its current transport submission", async (t) => {
+  const { backend, calls } = dshSocialFixture(t);
+  for (let i = 0; i < 2; i++) {
+    const params = socialParams();
+    params.binding.runId = `frame-transport-${i}`;
+    params.tools[0].function.name = "desktop_room_decide";
+    params.socialContextToken = "synthetic-desktop-capability-token";
+    params.inputImages = i
+      ? []
+      : [
+          {
+            mimeType: "image/jpeg",
+            data: "unique-dsh-frame-marker",
+            label: "frame",
+          },
+        ];
+    await backend.runDesktop(params);
+  }
+  const prompts = calls.filter(({ name }) => name === "prompt");
+  assert.equal(prompts.length, 2);
+  assert.match(
+    JSON.stringify(prompts[0].args.content),
+    /unique-dsh-frame-marker/,
+  );
+  assert.doesNotMatch(
+    JSON.stringify(prompts[1].args.content),
+    /unique-dsh-frame-marker/,
+  );
+  assert.equal(calls.filter(({ name }) => name === "create").length, 2);
 });

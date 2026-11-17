@@ -17,6 +17,53 @@
     "retentionDays": 30,
     "resourceBudget": null
   },
+  "desktopHome": {
+    "enabled": false,
+    "toolRoles": [],
+    "bodyControlRoles": [],
+    "activityRoles": [],
+    "interactionsEnabled": false,
+    "publicPerception": {
+      "enabled": false,
+      "nearbyDip": 320,
+      "firstMin": 5,
+      "firstMax": 8,
+      "idleMin": 15,
+      "idleMax": 25,
+      "resumeMin": 2,
+      "resumeMax": 5,
+      "waitMin": 2,
+      "waitMax": 30,
+      "restMin": 5,
+      "restMax": 30,
+      "greetingSeconds": 60,
+      "arrivalSeconds": 30,
+      "mergeSeconds": 5,
+      "recentMinutes": 10,
+      "recentLimit": 5,
+      "idleLimit": 3,
+      "totalLimit": 4
+    },
+    "residentPreferences": {},
+    "autonomousObservation": false,
+    "observationRoles": [],
+    "observationRetentionDays": 7,
+    "displayObservation": {
+      "minutes": 15,
+      "attempts": 4
+    },
+    "screenView": {
+      "enabled": false
+    },
+    "nativeControl": {
+      "enabled": false
+    },
+    "browserControl": {
+      "enabled": false
+    },
+    "maxTurns": 6,
+    "refreshMinutes": 60
+  },
   "privateLikeGroups": [],
   "games": {
     "enabled": false,
@@ -79,6 +126,7 @@
       "name": "角色 A",
       "connectionId": "napcat-a",
       "backendId": "dsh-desktop",
+      "memoryRecall": "auto",
       "paused": true,
       "subject": {
         "inboxEnabled": false
@@ -113,7 +161,13 @@
       },
       "maxConsecutiveSends": 3,
       "behavior": {
+        "replyCheckEnabled": false,
         "focusedGroupReply": false,
+        "focusedGroupMentionReply": false,
+        "optionalGroupBacklog": false,
+        "compactChatGroups": [],
+        "compactChatInstructionGroups": [],
+        "relationshipRecallGroups": [],
         "maxOpenDraftsPerConversation": 4,
         "imageInput": {
           "enabled": false,
@@ -195,6 +249,7 @@
       "name": "角色 B",
       "connectionId": "napcat-b",
       "backendId": "codex-cli",
+      "memoryRecall": "auto",
       "paused": true,
       "subject": {
         "inboxEnabled": false
@@ -229,7 +284,13 @@
       },
       "maxConsecutiveSends": 3,
       "behavior": {
+        "replyCheckEnabled": false,
         "focusedGroupReply": false,
+        "focusedGroupMentionReply": false,
+        "optionalGroupBacklog": false,
+        "compactChatGroups": [],
+        "compactChatInstructionGroups": [],
+        "relationshipRecallGroups": [],
         "maxOpenDraftsPerConversation": 4,
         "imageInput": {
           "enabled": false,

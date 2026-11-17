@@ -2,6 +2,7 @@
 import { createHash, createHmac, randomBytes } from "node:crypto";
 import { isPrivateLikeGroup } from "./config.mjs";
 import { liveInput, recordedInput } from "./live-input.mjs";
+import { trackGroupRecall } from "./group-recall.mjs";
 import { quotedMessage, references } from "./person-cards.mjs";
 import { transcriptKey } from "../memory/store.mjs";
 import { RECALL_NOTICE_BODY } from "../memory/recalls.mjs";
@@ -230,16 +231,26 @@ export function presentationCheckpoint(runtime, ctx, provisional, items = []) {
   return { readThroughSeq: through, ...(gap ? { readGap: gap } : {}) };
 }
 
+export class UnseenWatermark extends Error {
+  /** @param {ReturnType<typeof presentationCheckpoint>} checkpoint */
+  constructor(checkpoint) {
+    super("UNSEEN_WATERMARK");
+    this.checkpoint = checkpoint;
+  }
+}
+
 /** @param {any} runtime @param {any} ctx @param {number} through */
 export function assertReadCheckpoint(runtime, ctx, through) {
   if (
     !Number.isSafeInteger(through) ||
     through < 0 ||
     !Number.isSafeInteger(ctx.shownSeq) ||
-    ctx.shownSeq < 0 ||
-    through > presentationCheckpoint(runtime, ctx).readThroughSeq
+    ctx.shownSeq < 0
   )
-    throw Error("UNSEEN_WATERMARK");
+    throw new UnseenWatermark(presentationCheckpoint(runtime, ctx, new Map()));
+  const checkpoint = presentationCheckpoint(runtime, ctx);
+  if (through > checkpoint.readThroughSeq)
+    throw new UnseenWatermark(checkpoint);
 }
 
 /** @typedef {{scope:string, throughSeq:number, refs: {id:string,version:string}[]}} FrozenCheckpoint */
@@ -388,15 +399,52 @@ export function inputDisposition(runtime, ctx, ref) {
 }
 
 /** @param {any} runtime @param {any} ctx */
-export function focusedGroupReplyEnabled(runtime, ctx) {
+export function usesOptionalGroupBacklog(runtime, ctx) {
   return (
     ctx.conversation.startsWith("group:") &&
-    isPrivateLikeGroup(runtime.config, ctx.conversation) &&
-    runtime.agent(ctx.agentId).behavior.focusedGroupReply === true &&
-    ctx.allowedTools?.includes("qq_send") &&
+    runtime.agent(ctx.agentId).behavior.optionalGroupBacklog === true &&
     !ctx.activeIntentId &&
     !ctx.scheduleRunId
   );
+}
+
+/** @param {any} runtime @param {any} ctx */
+export function focusedGroupReplyMode(runtime, ctx) {
+  if (
+    !ctx.conversation.startsWith("group:") ||
+    !ctx.allowedTools?.includes("qq_send") ||
+    ctx.activeIntentId ||
+    ctx.scheduleRunId
+  )
+    return null;
+  const { behavior } = runtime.agent(ctx.agentId);
+  if (isPrivateLikeGroup(runtime.config, ctx.conversation))
+    return behavior.focusedGroupReply === true ? "private-like" : null;
+  return behavior.focusedGroupMentionReply === true ? "mention" : null;
+}
+
+/** @param {any} runtime @param {any} ctx @param {string} id */
+export function focusedReplyInput(runtime, ctx, id) {
+  const mode = focusedGroupReplyMode(runtime, ctx);
+  if (!mode) return null;
+  const row = liveInput(runtime, ctx.agentId, ctx.conversation, id);
+  if (!row?.message_id) return null;
+  if (mode === "mention") {
+    // Text that looks like an @ is not a gateway mention of this account.
+    const { segments } = JSON.parse(row.payload);
+    const { accountId } = runtime.connection(
+      runtime.agent(ctx.agentId).connectionId,
+    );
+    if (
+      !Array.isArray(segments) ||
+      !segments.some(
+        (segment) =>
+          segment?.type === "at" && String(segment.data?.qq) === accountId,
+      )
+    )
+      return null;
+  }
+  return row;
 }
 
 /** @param {string} toolName @param {any} input */
@@ -435,10 +483,14 @@ export function snapshotReviewInput(runtime, ctx, baseline, replyEventId) {
   const { db, scope, state } = inputs(runtime, ctx);
   const boundary = recallBoundary(runtime, ctx);
   const focus =
-    replyEventId &&
-    replyEventId === ctx.focusedReplyId &&
-    focusedGroupReplyEnabled(runtime, ctx)
-      ? liveInput(runtime, ctx.agentId, ctx.conversation, replyEventId)
+    replyEventId && replyEventId === ctx.focusedReplyId
+      ? focusedReplyInput(runtime, ctx, replyEventId)
+      : null;
+  const backlogThrough =
+    !focus &&
+    usesOptionalGroupBacklog(runtime, ctx) &&
+    Number.isSafeInteger(ctx.optionalBacklogThroughSeq)
+      ? ctx.optionalBacklogThroughSeq
       : null;
   const related = new Set(focus ? [focus.id] : []);
   const keep = [
@@ -460,6 +512,7 @@ export function snapshotReviewInput(runtime, ctx, baseline, replyEventId) {
   let blocked = state.history_required ? "history_baseline_required" : null;
   for (const row of rows) {
     if (focus && !inFocusedReview(db, row, focus, related)) continue;
+    if (backlogThrough !== null && row.seq <= backlogThrough) continue;
     if (!eligible(runtime, ctx, row)) continue;
     observedIds.push(row.id);
     if (!visible(runtime, ctx, row, boundary)) {
@@ -474,6 +527,7 @@ export function snapshotReviewInput(runtime, ctx, baseline, replyEventId) {
     throughSeq: Math.max(state.closed_through, items.at(-1)?.seq || 0),
     revision: state.revision,
     focus: focus?.id ?? null,
+    backlogThrough,
     scope,
     observedIds,
     blocked,
@@ -483,7 +537,7 @@ export function snapshotReviewInput(runtime, ctx, baseline, replyEventId) {
 /** @typedef {{draftId:string, version:number, content:unknown, baseline?:ReviewBaseline, checkpoint?:any, replyEventId?:string}} DraftBinding */
 /** @typedef {ReturnType<typeof snapshotReviewInput>} ReviewSnapshot */
 /** @typedef {{scope:string, throughSeq:number, accepted:InputRef[], snapshotHash:string}} ReviewedInput */
-/** @typedef {{binding:DraftBinding, epoch:string, snapshot:ReviewSnapshot, policy:boolean, checkpoint:any, generation:number, generations:Map<string,number>, review?:ReviewedInput, executionId?:string, original?:DraftGrant, confirmation?:string}} DraftGrant */
+/** @typedef {{binding:DraftBinding, epoch:string, snapshot:ReviewSnapshot, policy:boolean, checkpoint:any, generation:number, generations:Map<string,number>, groupRecall?:string, review?:ReviewedInput, executionId?:string, original?:DraftGrant, confirmation?:string}} DraftGrant */
 /** @type {WeakMap<object, {epoch:string, draft:Map<string,DraftGrant>, generations:Map<string,number>, legacy:Map<string,string>, legacyKey:Buffer}>} */
 const grants = new WeakMap();
 
@@ -504,20 +558,21 @@ function grantState(ctx) {
 
 /** @param {ReviewSnapshot} snapshot */
 function snapshotDigest(snapshot) {
-  return (
-    createHash("sha256")
-      // Unrelated arrivals still advance the conversation revision. A quoted
-      // reply binds only the live target and the input versions in its scope.
-      .update(
-        JSON.stringify([snapshot.focus ?? snapshot.revision, snapshot.items]),
-      )
-      .digest("hex")
-  );
+  // In a scoped review, unrelated revisions must not invalidate a draft.
+  const boundary =
+    snapshot.focus ??
+    (snapshot.backlogThrough === null
+      ? snapshot.revision
+      : ["optional-backlog", snapshot.backlogThrough]);
+  return createHash("sha256")
+    .update(JSON.stringify([boundary, snapshot.items]))
+    .digest("hex");
 }
 
-/** @param {any} runtime @param {any} ctx */
-function allowsExclusion(runtime, ctx) {
+/** @param {any} runtime @param {any} ctx @param {string|null} [focus] */
+function allowsExclusion(runtime, ctx, focus = null) {
   return (
+    !focus &&
     ctx.conversation.startsWith("group:") &&
     !isPrivateLikeGroup(runtime.config, ctx.conversation)
   );
@@ -575,7 +630,10 @@ function grantMismatch(runtime, ctx, grant, binding) {
     !isDeepStrictEqual(grant.binding.baseline, binding.baseline)
   )
     return "DRAFT_CHANGED";
-  if (grant.policy !== allowsExclusion(runtime, ctx)) return "POLICY_CHANGED";
+  if (grant.policy !== allowsExclusion(runtime, ctx, grant.snapshot.focus))
+    return "POLICY_CHANGED";
+  if (grant.groupRecall !== JSON.stringify(ctx.currentGroupRecall?.()))
+    return "GROUP_RECALL_CHANGED";
   const current = snapshotReviewInput(
     runtime,
     ctx,
@@ -583,7 +641,11 @@ function grantMismatch(runtime, ctx, grant, binding) {
     binding.replyEventId,
   );
   if (current.scope !== grant.snapshot.scope) return "CONTEXT_CHANGED";
-  if (current.focus !== grant.snapshot.focus) return "POLICY_CHANGED";
+  if (
+    current.focus !== grant.snapshot.focus ||
+    current.backlogThrough !== grant.snapshot.backlogThrough
+  )
+    return "POLICY_CHANGED";
   if (current.blocked) return blockedReason(current);
   if (snapshotDigest(current) !== snapshotDigest(grant.snapshot)) {
     const versions = new Map(
@@ -614,8 +676,8 @@ export class InputReviewRequired extends Error {
   }
 }
 
-/** @param {any} runtime @param {any} ctx @param {DraftBinding} binding @param {ReviewSnapshot} snapshot @returns {DraftGrant} */
-function draftGrant(runtime, ctx, binding, snapshot) {
+/** @param {any} runtime @param {any} ctx @param {DraftBinding} binding @param {ReviewSnapshot} snapshot @param {string} [groupRecall] @returns {DraftGrant} */
+function draftGrant(runtime, ctx, binding, snapshot, groupRecall) {
   const { generations } = grantState(ctx);
   return {
     binding,
@@ -623,8 +685,9 @@ function draftGrant(runtime, ctx, binding, snapshot) {
     snapshot,
     generations,
     generation: generations.get(binding.draftId) ?? 0,
-    policy: allowsExclusion(runtime, ctx),
+    policy: allowsExclusion(runtime, ctx, snapshot.focus),
     checkpoint: binding.checkpoint,
+    groupRecall,
   };
 }
 
@@ -644,7 +707,9 @@ export function initialDraftReview(runtime, ctx, binding) {
     )
   )
     return null;
-  const grant = draftGrant(runtime, ctx, binding, snapshot);
+  const groupRecall = JSON.stringify(ctx.currentGroupRecall?.());
+  if (groupRecall !== ctx.openingGroupRecall) return null;
+  const grant = draftGrant(runtime, ctx, binding, snapshot, groupRecall);
   grant.review = reviewed(snapshot);
   return grant;
 }
@@ -790,7 +855,10 @@ export function prepareDraftReview(
     result.preparation = { state: "blocked", reason: blocked };
     return result;
   }
-  const grant = draftGrant(runtime, ctx, binding, snapshot);
+  const groupRecall = ctx.currentGroupRecall?.();
+  const recallVersion = JSON.stringify(groupRecall);
+  const recallChanged = recallVersion !== ctx.openingGroupRecall;
+  const grant = draftGrant(runtime, ctx, binding, snapshot, recallVersion);
   const token = randomBytes(32).toString("hex");
   const missing = missingInput(ctx, snapshot);
   const materials = reviewMaterials(runtime, ctx, missing);
@@ -815,11 +883,22 @@ export function prepareDraftReview(
       reason:
         reason ?? (remaining.length ? "READ_GAP" : "REVIEW_DECISION_REQUIRED"),
       missing: missingItems(ctx, remaining, pointerLimit),
-      ...(inline && remaining.length && shown.proofs.size
+      ...(recallChanged
         ? {
-            hint: "本页已附部分原文。用同一草稿的 qq_draft prepare 继续；若一页没有原文，按 missing 中的入口补读。",
+            groupRecall: groupRecall ?? { required: [], optional: [] },
+            groupRecallNotice:
+              "本轮相关相处资料已更新。请按当前材料重新核对草稿。",
           }
         : {}),
+      hint: candidateToken
+        ? `${shown.items.length ? "已附审阅材料。" : "没有新增待展示材料。"}待你决定是否提交当前草稿。决定发送时，用 qq_draft continue 和本次 token 提交当前版本。`
+        : shown.proofs.size
+          ? "本页已附部分原文。用同一草稿的 qq_draft prepare 分批补读；没有附原文时，再看 missing 的续读入口。"
+          : !snapshot.focus &&
+              remaining.length > 1 &&
+              ctx.allowedTools?.includes("conversation_read")
+            ? "积压可用 conversation_read 分页，从 missing 第一项的 seq 前一位开始，按 nextAfterSeq 顺序续读。单条超长原文用 missing 的入口。读完再用 qq_draft prepare。"
+            : "按 missing 的入口续读未附上的原文，再用 qq_draft prepare 核对当前版本。",
       pendingDecision: snapshot.items.length,
       ...(binding.checkpoint
         ? { readThroughSeq: binding.checkpoint.throughSeq }
@@ -867,6 +946,7 @@ export function prepareDraftReview(
           runtime.contexts.commitSeen(ctx, shown);
           trackMindRecords(runtime, ctx, shown.tracked, "review-input");
         }
+        if (recallChanged) trackGroupRecall(ctx, groupRecall);
         if (canGrant && !missingInput(ctx, snapshot).length)
           grantState(ctx).draft.set(token, grant);
         return true;

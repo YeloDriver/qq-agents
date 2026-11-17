@@ -1,3 +1,4 @@
+import { desktopHomePolicy } from "../home/desktop-home-policy.mjs";
 import { homeSocialPolicySchema } from "../home/social-policy.mjs";
 import { homePolicySchema } from "../home/policy.mjs";
 import { gamePolicy, agentGamePolicy } from "../games/framework/policy.mjs";
@@ -14,6 +15,7 @@ import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import {
+  allowed,
   behaviorSchema,
   schedulerSchema,
   voiceSchema,
@@ -21,6 +23,13 @@ import {
   crossGroupSchema,
   operationsSchema,
 } from "./policy.mjs";
+export { allowed, allowedGroups, isPrivateLikeGroup } from "./policy.mjs";
+
+import {
+  MEMORY_AGENT_LIMITS,
+  MEMORY_AGENT_TOOLS,
+  memoryModelSelection,
+} from "./functional-agents.mjs";
 
 const id = z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/);
 const qq = z.string().regex(/^\d{1,20}$/);
@@ -41,6 +50,14 @@ const loopback = z.string().refine((s) => {
   }
 }, "Loopback URL required");
 const loopbackHosts = ["127.0.0.1", "localhost", "[::1]"];
+function loopbackPort(value) {
+  if (!value) return undefined;
+  const url = new URL(value);
+  // Localhost may resolve to either address family. Treat aliases on the
+  // same port as overlapping instead of relying on host resolver order.
+  if (loopbackHosts.includes(url.hostname))
+    return url.port || (url.protocol === "https:" ? "443" : "80");
+}
 // Names a container network can reach without leaving the machine or LAN: a
 // single-label Docker service name, host.docker.internal, an RFC 1918 IPv4
 // address or an IPv6 unique-local address. Link-local (cloud metadata),
@@ -140,6 +157,66 @@ const toolServer = z
       s.transport === "stdio" ? !!s.command && !s.url : !!s.url && !s.command,
     "Select a command for stdio or URL for HTTP/SSE",
   );
+const functionalInstructions = z.string().max(32000).optional();
+const conversationAgentFields = {
+  instructions: functionalInstructions,
+  effort: z.string().trim().min(1).max(80).optional(),
+  tools: z.array(z.enum(TOOL_NAMES)).max(TOOL_NAMES.length).optional(),
+  delegatesTo: z.array(z.literal("memory")).max(1).optional(),
+};
+const functionalAgents = z
+  .object({
+    subject: z
+      .object({ kind: z.literal("subject"), ...conversationAgentFields })
+      .strict()
+      .optional(),
+    qq: z
+      .object({ kind: z.literal("qq-dialogue"), ...conversationAgentFields })
+      .strict()
+      .optional(),
+    memory: z
+      .object({
+        kind: z.literal("memory"),
+        enabled: z.boolean().default(false),
+        backendId: id.optional(),
+        model: z.string().trim().min(1).max(256).optional(),
+        effort: z.string().trim().min(1).max(80).optional(),
+        instructions: functionalInstructions,
+        tools: z
+          .array(z.enum(MEMORY_AGENT_TOOLS))
+          .max(MEMORY_AGENT_TOOLS.length)
+          .default(() => [...MEMORY_AGENT_TOOLS]),
+        pilot: z
+          .object({
+            groups: z.array(qq).max(20).default([]),
+            semantic: z.boolean().optional(),
+            openingTimeoutMs: z.number().int().min(1).max(6000).default(4000),
+          })
+          .strict()
+          .optional(),
+        onDemand: z
+          .object({
+            timeoutMs: z
+              .number()
+              .int()
+              .min(1)
+              .max(MEMORY_AGENT_LIMITS.timeoutMs)
+              .default(MEMORY_AGENT_LIMITS.timeoutMs),
+            maxLookups: z
+              .number()
+              .int()
+              .min(1)
+              .max(MEMORY_AGENT_LIMITS.maxLookups)
+              .default(MEMORY_AGENT_LIMITS.maxLookups),
+          })
+          .strict()
+          .prefault({}),
+      })
+      .strict()
+      .optional(),
+  })
+  .strict()
+  .optional();
 export const configSchema = z
   .object({
     version: z.literal(1),
@@ -147,6 +224,7 @@ export const configSchema = z
     port: z.number().int().min(0).max(65535).default(3210),
     games: gamePolicy,
     homeSocial: homeSocialPolicySchema,
+    desktopHome: desktopHomePolicy,
     board: z
       .object({
         // Missing persisted fields retain the legacy disabled policy; new installs set true explicitly.
@@ -253,6 +331,7 @@ export const configSchema = z
           label: z.string(),
           provider: z.string().default(""),
           baseUrl: z.string().optional(),
+          functionalAgentOnly: z.boolean().optional(),
           // OpenAI-compatible only. No schema defaults: existing DSH/Codex
           // configs must parse unchanged so their session signatures hold.
           apiKeyEnv: envName.optional(),
@@ -349,6 +428,22 @@ export const configSchema = z
             path: ["baseUrl"],
           },
         )
+        .refine(
+          (backend) =>
+            backend.functionalAgentOnly !== true ||
+            (backend.type === "dsh" &&
+              backend.preset === "qq-unified" &&
+              !!backend.baseUrl &&
+              URL.canParse(backend.baseUrl) &&
+              new URL(backend.baseUrl).protocol === "http:" &&
+              new URL(backend.baseUrl).pathname === "/" &&
+              !backend.recovery.dshInstance),
+          {
+            message:
+              "A dedicated functional backend requires a fixed DSH loopback origin",
+            path: ["functionalAgentOnly"],
+          },
+        )
         .refine((backend) => backend.type !== "openai" || !!backend.baseUrl, {
           message: "An OpenAI-compatible backend needs baseUrl",
           path: ["baseUrl"],
@@ -378,6 +473,8 @@ export const configSchema = z
           paused: z.boolean().default(true),
           model: z.string().default(""),
           effort: z.string().default(""),
+          functionalAgents,
+          memoryRecall: z.enum(["auto", "enabled", "disabled"]).optional(),
           persona: z.string().max(32000).default(""),
           appearance: z.string().max(2000).default(""),
           selfPolicy: selfPolicySchema,
@@ -401,7 +498,9 @@ export const configSchema = z
               users: z.array(qq).default([]),
             })
             .strict(),
-          tools: z.array(z.string()).default(() => [...TOOL_NAMES]),
+          tools: z
+            .array(z.string())
+            .default(() => TOOL_NAMES.filter((name) => name !== "video_read")),
           wake: z
             .object({
               mentions: z.boolean().default(true),
@@ -495,12 +594,50 @@ export function validateConfig(input) {
     new Set(c.connections.map((r) => r.accountId)).size !== c.connections.length
   )
     throw Error("DUPLICATE_QQ_ACCOUNT");
-  for (const a of c.agents) {
+  const ordinaryPorts = new Set(
+    c.backends
+      .filter((backend) => !backend.functionalAgentOnly)
+      .map((backend) => loopbackPort(backend.baseUrl)),
+  );
+  for (const backend of c.backends) {
     if (
-      !c.connections.some((x) => x.id === a.connectionId) ||
-      !c.backends.some((x) => x.id === a.backendId)
+      backend.functionalAgentOnly &&
+      ordinaryPorts.has(loopbackPort(backend.baseUrl))
     )
+      throw Error("CONFIG_SCHEMA_INVALID");
+  }
+  for (const a of c.agents) {
+    const roleBackend = c.backends.find((x) => x.id === a.backendId);
+    if (!c.connections.some((x) => x.id === a.connectionId) || !roleBackend)
       throw Error("INVALID_REFERENCE");
+    if (roleBackend.functionalAgentOnly) throw Error("CONFIG_SCHEMA_INVALID");
+
+    if (
+      (a.functionalAgents?.qq?.effort || a.functionalAgents?.subject?.effort) &&
+      (roleBackend.type !== "dsh" || !(a.model || roleBackend.model))
+    )
+      throw Error("CONFIG_SCHEMA_INVALID");
+
+    const memory = a.functionalAgents?.memory;
+    if (!memory) continue;
+    if (
+      memory.pilot &&
+      ((!a.memoryRecall && !memory.pilot.groups.length) ||
+        memory.pilot.groups.some((group) => !allowed(a, "group:" + group, c)))
+    )
+      throw Error("CONFIG_SCHEMA_INVALID");
+    if (!memory.backendId) {
+      if (memory.enabled) throw Error("CONFIG_SCHEMA_INVALID");
+      continue;
+    }
+    const backend = c.backends.find((x) => x.id === memory.backendId);
+    if (!backend) throw Error("INVALID_REFERENCE");
+    if (!backend.functionalAgentOnly) throw Error("CONFIG_SCHEMA_INVALID");
+    if (memory.enabled) {
+      const { provider, model } = memoryModelSelection(memory, backend);
+      if (!provider.trim() || !model.trim())
+        throw Error("CONFIG_SCHEMA_INVALID");
+    }
   }
   // An account is one public identity; multiple backend choices do not create ambiguous authors.
   if (new Set(c.agents.map((a) => a.connectionId)).size !== c.agents.length)
@@ -593,26 +730,6 @@ export class ConfigStore {
     this.revision = configRevision(c);
     return this.value;
   }
-}
-export function isPrivateLikeGroup(config, conversation) {
-  return (
-    String(conversation).startsWith("group:") &&
-    (config.privateLikeGroups || []).includes(String(conversation).slice(6))
-  );
-}
-
-export function allowedGroups(agent, config) {
-  return [
-    ...new Set([...agent.allow.groups, ...(config.privateLikeGroups || [])]),
-  ];
-}
-
-export function allowed(agent, conversation, config = {}) {
-  const [kind, target] = String(conversation).split(":");
-  return kind === "group"
-    ? agent.allow.groups.includes(target) ||
-        isPrivateLikeGroup(config, conversation)
-    : kind === "private" && agent.allow.users.includes(target);
 }
 export function inSilence(agent, date = new Date()) {
   return agent.silence.some((s) => {

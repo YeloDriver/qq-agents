@@ -1,6 +1,10 @@
 import { refreshRhythm } from "./rhythm.mjs";
 import { isPrivateLikeGroup, validateConfig } from "./config.mjs";
 import { configImpact, changedConfigFields } from "./config-impact.mjs";
+import {
+  memoryAgentDefinition,
+  retainFunctionalConfigVersion,
+} from "./functional-agents.mjs";
 import { waitForDrain } from "../updates/drain.mjs";
 import { SUBJECT } from "./lifecycle.mjs";
 import { BanterCoordinator } from "../../vendor/local-bridge/banter.mjs";
@@ -12,11 +16,25 @@ export async function commitConfig(runtime, next, revision) {
   if (revision !== runtime.configStore.revision) throw Error("CONFIG_CONFLICT");
   const before = runtime.config;
   const impact = configImpact(before, next);
-  const { agentIds, connectionIds, backendIds } = impact;
+  const {
+    agentIds,
+    connectionIds,
+    backendIds,
+    groupAdmissionOnly,
+    revokedGroups,
+  } = impact;
+  let revokedGroupScopes = 0;
   const affectedBackends = new Set(
-    [...before.agents, ...next.agents]
-      .filter((a) => agentIds.has(a.id))
-      .map((a) => a.backendId),
+    [before, next].flatMap((config) =>
+      config.agents
+        .filter((a) => agentIds.has(a.id))
+        .flatMap((a) => {
+          const memory = memoryAgentDefinition(a, config);
+          return memory?.enabled && memory.backendId
+            ? [a.backendId, memory.backendId]
+            : [a.backendId];
+        }),
+    ),
   );
   for (const id of new Set([...affectedBackends, ...backendIds]))
     if (runtime.backendConnections.operations.has(id))
@@ -29,7 +47,20 @@ export async function commitConfig(runtime, next, revision) {
   ]
     .filter((ctx) => agentIds.has(ctx.agentId) && ctx.done)
     .map((ctx) => ctx.done);
+  // A changed ordinary DSH route could claim the port of an outstanding lease.
+  const dshRoutesChanged = [...before.backends, ...next.backends].some(
+    (backend) => backend.type === "dsh" && backendIds.has(backend.id),
+  );
+  for (const lease of runtime.backendConnections.functionalBackendLeases) {
+    if (
+      dshRoutesChanged ||
+      agentIds.has(lease.roleId) ||
+      backendIds.has(lease.parentBackendId)
+    )
+      finishing.push(lease.done);
+  }
   runtime.configChanging = true;
+  runtime.configChangesGroupAdmissionOnly = groupAdmissionOnly;
   let settle;
   // Lets a safety control (pause) wait out this commit instead of failing.
   runtime.configSettled = new Promise((resolve) => (settle = resolve));
@@ -97,7 +128,30 @@ export async function commitConfig(runtime, next, revision) {
       runtime.configDrain = null;
     }
     // Commit before revoking permissions; a failed disk write leaves old work usable.
-    runtime.configStore.save(next, revision);
+    const saved = runtime.configStore.save(next, revision);
+    runtime.desktopVisits.refresh?.();
+    if (groupAdmissionOnly) retainFunctionalConfigVersion(before, saved);
+    else runtime.functionalDelegation?.invalidate();
+    for (const [id, groups] of revokedGroups) {
+      const changes = changedConfigFields(before, next, id);
+      for (const group of groups) {
+        revokedGroupScopes++;
+        const conversation = "group:" + group;
+        finishing.push(
+          apply(() =>
+            runtime.cancelConversation(
+              id,
+              conversation,
+              "configuration",
+              changes,
+            ),
+          ),
+        );
+        finishing.push(
+          apply(() => runtime.conversations.revokeAdmission(id, conversation)),
+        );
+      }
+    }
     refreshRhythm(runtime, before, next);
     for (const [token, ctx] of runtime.capabilities)
       if (agentIds.has(ctx.agentId)) {
@@ -150,6 +204,16 @@ export async function commitConfig(runtime, next, revision) {
         }
       }
     });
+    await apply(() => {
+      for (const a of next.agents) {
+        const previous = before.agents.find((role) => role.id === a.id);
+        // A fresh opt-in must not revive checks persisted before it was enabled.
+        if (
+          previous?.behavior.replyCheckEnabled !== a.behavior.replyCheckEnabled
+        )
+          runtime.conversations.clearReplyChecks(a.id);
+      }
+    });
     await apply(() => runtime.home.syncAgents());
     await Promise.all(
       [...impact.paused].map((id) =>
@@ -182,6 +246,7 @@ export async function commitConfig(runtime, next, revision) {
       await apply(() => {
         const m = runtime.memory.bind(id),
           state = m.state(SUBJECT);
+        if (state.nextCheckNote) return;
         m.setState(SUBJECT, {
           ...state,
           nextCheckAt:
@@ -212,6 +277,7 @@ export async function commitConfig(runtime, next, revision) {
     return {
       saved: true,
       affectedAgents: [...agentIds],
+      revokedGroupScopes,
       reconnectRequired: connectionIds.size > 0,
       reconnectConnections: [...connectionIds].filter((id) =>
         next.connections.some((c) => c.id === id && c.enabled),
@@ -224,6 +290,7 @@ export async function commitConfig(runtime, next, revision) {
     runtime.reconfiguringAgents = new Set();
     runtime.reconfiguringConnections = new Set();
     runtime.configChanging = false;
+    runtime.configChangesGroupAdmissionOnly = false;
     settle();
   }
 }

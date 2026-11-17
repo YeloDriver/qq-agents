@@ -8,6 +8,7 @@ import http from "node:http";
 import { createHash, randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import crossSpawn from "cross-spawn";
+import { z } from "zod";
 import { execFileSync } from "node:child_process";
 import { buildChildEnv } from "../core/child-env.mjs";
 import { sanitizeBackendDiagnostic } from "../core/session-records.mjs";
@@ -27,6 +28,18 @@ import {
 } from "./turn-failure.mjs";
 import { AntigravityMedia } from "./antigravity-media.mjs";
 import { AntigravityStreamWorker } from "./antigravity-stream.mjs";
+import {
+  DESKTOP_BROWSER_CONTROL,
+  DESKTOP_DECISION,
+  DESKTOP_NATIVE_CONTROL,
+  DESKTOP_SCREEN_VIEW,
+} from "../tools/names.mjs";
+import {
+  VIDEO_READ,
+  videoDelivery,
+  videoResponseGuide,
+} from "../video/policy.mjs";
+import { mediaLease, mediaSubmitted } from "../tools/media-lease.mjs";
 
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -74,6 +87,116 @@ export async function listenAntigravityEndpoint(server, signal) {
     );
   }
   throw Error(signal.aborted ? "ABORTED" : "ANTIGRAVITY_ENDPOINT_INVALID");
+}
+
+const acpReplyName = "qq_reply_call";
+const acpDesktopName = "qq_desktop_call";
+const acpVideoName = "qq_video_call";
+const acpReplyActions = new Set(["qq_send", "qq_send_burst", "qq_draft"]);
+const acpVideoActions = new Set([VIDEO_READ]);
+const acpDesktopActions = new Set([
+  DESKTOP_NATIVE_CONTROL,
+  DESKTOP_BROWSER_CONTROL,
+]);
+const acpEagerTools = new Set([
+  acpReplyName,
+  acpDesktopName,
+  "conversation_read",
+  "qq_delivery_status",
+  acpVideoName,
+]);
+
+/** @param {string} name @param {Set<string>} names @param {Set<string>} permitted @param {string} description */
+function acpActionTool(name, names, permitted, description) {
+  const actions = [...names].filter((name) => permitted.has(name));
+  if (!actions.length) return null;
+  return {
+    name,
+    description,
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string", enum: actions },
+        argumentsJson: { type: "string" },
+      },
+      required: ["name", "argumentsJson"],
+      additionalProperties: false,
+    },
+  };
+}
+
+/** @param {Set<string>} names */
+function acpReplyTool(names) {
+  return acpActionTool(
+    acpReplyName,
+    names,
+    acpReplyActions,
+    "Run an allowed QQ text or draft action. Use its logical name and serialize its original argument object as argumentsJson. Delivery and draft checks still apply.",
+  );
+}
+
+/** @param {Set<string>} names */
+function acpDesktopTool(names) {
+  return acpActionTool(
+    acpDesktopName,
+    names,
+    acpDesktopActions,
+    "Run an authorized desktop window or browser action. Use its logical name and serialize its original argument object as argumentsJson.",
+  );
+}
+
+/** @param {Set<string>} names */
+function acpVideoTool(names) {
+  return acpActionTool(
+    acpVideoName,
+    names,
+    acpVideoActions,
+    "Watch an authorized video. Set name to video_read and argumentsJson to its serialized arguments: sourceId, action (overview or rewatch), optional linkIndex, and for rewatch, startMs, endMs and the current requestId when following up on an earlier message.",
+  );
+}
+
+const acpActionEnvelope = z
+  .object({
+    name: z.string(),
+    argumentsJson: z
+      .string()
+      .transform((text, ctx) => {
+        try {
+          return JSON.parse(text);
+        } catch {
+          ctx.addIssue({ code: "custom", message: "Expected a JSON object" });
+          return z.NEVER;
+        }
+      })
+      .pipe(z.record(z.string(), z.unknown())),
+  })
+  .strict();
+
+const genericMcpGuide =
+  'Call call_mcp_tool with ServerName="qq-agents", ToolName equal to an allowed name, and Arguments matching that tool\'s JSON schema below. ';
+const acpMcpGuide =
+  'For qq_send, qq_send_burst, or qq_draft, use mcp_qq-agents_qq_reply_call if listed. For desktop_native_control or desktop_browser_control, use mcp_qq-agents_qq_desktop_call. For video_read, use mcp_qq-agents_qq_video_call. For these entries, pass the logical tool name as name and serialize its original argument object as argumentsJson. For other actions, use the native MCP tool if it is listed for this turn. Otherwise, if call_mcp_tool is available, use ServerName="qq-agents", the logical ToolName, and Arguments matching the schema below. ';
+const acpImageGuide =
+  "Authorized MCP image content blocks contain visible pixels. Inspect those pixels directly; never read files to view an image. ";
+const acpScreenshotGuide =
+  "Inspect inline MCP image blocks directly. The bridge supplies a captured desktop screenshot in the next native prompt of this desktop turn. Do not describe pixels before that image arrives. ";
+const previousAcpScreenshotGuide =
+  "Inspect inline MCP image blocks directly. For a desktop screenshot returned as a file, use native read_file (Path) or view_file (AbsolutePath) on the exact path authorized for this turn before describing the pixels. Never read other files or reuse a previous turn image path. ";
+const acpScreenWaiting = {
+  content: [
+    {
+      type: "text",
+      text: "截图已就绪。请结束当前模型请求，先不要提交桌面决定；桥接会在同一桌面回合继续下一次模型请求并提供图片。",
+    },
+  ],
+};
+
+/** @param {RunParams} params */
+function acpDesktopScreen(params) {
+  return (
+    params.desktop === true &&
+    params.tools.some(({ name }) => name === DESKTOP_SCREEN_VIEW)
+  );
 }
 
 /** Headless result usage is cumulative; only a completed model-response step
@@ -517,9 +640,18 @@ export class AntigravityBackend {
     reuse = false,
     mediaRoot,
   ) {
+    const acp = this.config.cliProtocol === "acp";
     const names = new Set(
       reuse ? ["qq_turn_call"] : params.tools.map((tool) => tool.name),
     );
+    if (acp) {
+      if (acpReplyTool(names)) names.add(acpReplyName);
+      if (names.delete(VIDEO_READ)) names.add(acpVideoName);
+      if (acpDesktopTool(names)) {
+        for (const name of acpDesktopActions) names.delete(name);
+        names.add(acpDesktopName);
+      }
+    }
     let hook = [process.execPath, path.join(here, "antigravity-guard.mjs")]
       .map((v) => antigravityShellQuote(v))
       .join(" ");
@@ -554,6 +686,17 @@ export class AntigravityBackend {
             command: process.execPath,
             args: [path.join(here, "antigravity-mcp.mjs")],
             enabledTools: [...names],
+            // ACP can switch between lazy and native routes across sessions.
+            // Register the reply path before generation using the same allowlist.
+            ...(acp
+              ? {
+                  tools: Object.fromEntries(
+                    [...names]
+                      .filter((name) => acpEagerTools.has(name))
+                      .map((name) => [name, { eager: true }]),
+                  ),
+                }
+              : {}),
             timeoutSeconds: 660,
           },
         },
@@ -570,7 +713,7 @@ export class AntigravityBackend {
     )
       managedFile(
         agentFile,
-        `---\nname: qq-agents\ndescription: QQ Agents restricted role\nmainAgent: true\nsubagent: false\ntools:\n  - finish\n  - view_file\nenable_mcp_tools: true\ncommandExecutionPolicy: off\n---\n${params.instructions || ""}\n\n${routing}Use the qq-agents MCP tools for actions. ${reuse ? "" : 'Call call_mcp_tool with ServerName="qq-agents", ToolName equal to an allowed name, and Arguments matching that tool\'s JSON schema below. '}Do not guess parameter names or read framework source to discover arguments. The current chat and authorization are bound by the bridge; never add target, chatId or context fields unless the schema requires them. Ordinary assistant text is never delivered to QQ. Only native read_file (Path) or legacy view_file (AbsolutePath) on the exact image paths returned by an authorized tool in the CURRENT turn is allowed. Always call the native image reader before describing those pixels; MCP path text is not visual evidence. Never read other files or reuse a previous turn image path; request the original bridge tool again. No native task, filesystem writes, shell, browser, scheduling or subagent actions are authorized.\n\nAllowed tool argument schemas keyed by ToolName (required fields and additionalProperties are binding):\n${JSON.stringify(Object.fromEntries(params.tools.map(({ name, inputSchema }) => [name, antigravitySchemaContract(inputSchema)])))}\n`,
+        `---\nname: qq-agents\ndescription: QQ Agents restricted role\nmainAgent: true\nsubagent: false\ntools:\n  - finish\n  - view_file\nenable_mcp_tools: true\ncommandExecutionPolicy: off\n---\n${params.instructions || ""}\n\n${routing}Use the qq-agents MCP tools for actions. ${reuse ? "" : genericMcpGuide}Do not guess parameter names or read framework source to discover arguments. The current chat and authorization are bound by the bridge; never add target, chatId or context fields unless the schema requires them. Ordinary assistant text is never delivered to QQ. Only native read_file (Path) or legacy view_file (AbsolutePath) on the exact image paths returned by an authorized tool in the CURRENT turn is allowed. Always call the native image reader before describing those pixels; MCP path text is not visual evidence. Never read other files or reuse a previous turn image path; request the original bridge tool again. No native task, filesystem writes, shell, browser, scheduling or subagent actions are authorized.\n\nAllowed tool argument schemas keyed by ToolName (required fields and additionalProperties are binding):\n${JSON.stringify(Object.fromEntries(params.tools.map(({ name, inputSchema }) => [name, antigravitySchemaContract(inputSchema)])))}\n`,
       );
     else {
       // Preserve the role instructions while refreshing compatible optional fields.
@@ -614,20 +757,21 @@ export class AntigravityBackend {
           "\n",
       );
     }
-    if (this.config.cliProtocol === "acp") {
+    if (acp) {
       // Replace only bridge-owned guidance, preserving arbitrary role instructions.
       const headless =
         "Only native read_file (Path) or legacy view_file (AbsolutePath) on the exact image paths returned by an authorized tool in the CURRENT turn is allowed. Always call the native image reader before describing those pixels; MCP path text is not visual evidence. Never read other files or reuse a previous turn image path; request the original bridge tool again. ";
-      managedFile(
-        agentFile,
-        fs
-          .readFileSync(agentFile, "utf8")
-          .replace("  - view_file\n", "")
-          .replace(
-            headless,
-            "Authorized MCP image content blocks contain visible pixels. Inspect those pixels directly; never read files to view an image. ",
-          ),
-      );
+      const imageGuide = acpDesktopScreen(params)
+        ? acpScreenshotGuide
+        : acpImageGuide;
+      const guide = fs
+        .readFileSync(agentFile, "utf8")
+        .replace(genericMcpGuide, acpMcpGuide)
+        .replace(headless, imageGuide)
+        .replace(acpImageGuide, imageGuide)
+        .replace(previousAcpScreenshotGuide, imageGuide)
+        .replace(acpScreenshotGuide, imageGuide);
+      managedFile(agentFile, guide.replace("  - view_file\n", ""));
     }
     const settings = path.join(workspace, "settings.json");
     managedFile(
@@ -644,7 +788,7 @@ export class AntigravityBackend {
           ],
           allow: [
             ...[...names].map((name) => `mcp(qq-agents/${name})`),
-            ...(this.config.cliProtocol === "acp"
+            ...(acp
               ? []
               : [
                   `read_file(${(mediaRoot || media.prepare()).replaceAll("\\", "/")}/*)`,
@@ -679,6 +823,9 @@ export class AntigravityBackend {
             model: this.config.model,
             effort: this.config.effort,
             session: params.session?.id,
+            desktop: params.desktop === true,
+            desktopScreen: acpDesktopScreen(params),
+            videoFrames: params.tools.some(({ name }) => name === "video_read"),
           }),
         ],
         {
@@ -858,29 +1005,42 @@ export class AntigravityBackend {
     await closeSocialSessions(this, filter);
   }
   /** @param {any} params */
+  async runDesktop(params) {
+    return this.runIsolated(params, "desktop");
+  }
+  /** @param {any} params */
   async runSocial(params) {
-    return runNativeSocial(this, params, async (session, conversation) => {
-      const key = createHash("sha256").update(conversation).digest("hex");
-      try {
-        fs.rmSync(path.join(this.root, "workspaces", key), {
-          recursive: true,
-          force: true,
-        });
-        if (session)
-          for (const suffix of ["", "-wal", "-shm"])
-            fs.rmSync(
-              path.join(
-                this.profile,
-                "cli",
-                "conversations",
-                session.id + ".db" + suffix,
-              ),
-              { force: true },
-            );
-      } catch {
-        throw Error("SOCIAL_CONTEXT_FINALIZATION_FAILED");
-      }
-    });
+    return this.runIsolated(params, "social");
+  }
+  /** @param {any} params @param {"social" | "desktop"} surface */
+  async runIsolated(params, surface) {
+    return runNativeSocial(
+      this,
+      params,
+      async (session, conversation) => {
+        const key = createHash("sha256").update(conversation).digest("hex");
+        try {
+          fs.rmSync(path.join(this.root, "workspaces", key), {
+            recursive: true,
+            force: true,
+          });
+          if (session)
+            for (const suffix of ["", "-wal", "-shm"])
+              fs.rmSync(
+                path.join(
+                  this.profile,
+                  "cli",
+                  "conversations",
+                  session.id + ".db" + suffix,
+                ),
+                { force: true },
+              );
+        } catch {
+          throw Error("SOCIAL_CONTEXT_FINALIZATION_FAILED");
+        }
+      },
+      surface,
+    );
   }
   /** @param {RunParams} params */
   async run(params) {
@@ -921,11 +1081,34 @@ export class AntigravityBackend {
     const pending = new Set();
     const diagnosticEvent = (/** @type {Record<string, unknown>} */ value) =>
       diagnosticActive && antigravityDiagnostic(params, timingStart, value);
-    const media = new AntigravityMedia(
-      undefined,
-      this.config.cliProtocol === "acp",
-    );
+    const acp = this.config.cliProtocol === "acp";
+    const media = new AntigravityMedia(undefined, acp);
     const names = new Set(params.tools.map((tool) => tool.name));
+    // ACP can offload MCP images, and an ACP session exposes no native file reader.
+    // Only the bridge's ACP client can claim the frame for its next native prompt.
+    const screenContinuation = acp && acpDesktopScreen(params);
+    const videoContinuation = acp && names.has("video_read");
+    /** @type {{contents: any[], current: () => boolean, setPending: (pending: boolean, submitted?: boolean) => void} | undefined} */
+    let videoFrames;
+    /** @type {{image: {type: string, mimeType: string, data: string}, current: () => boolean, submitted?: () => void} | undefined} */
+    let screenFrame;
+    /** @type {{id: string, current: () => boolean, submitted?: () => void} | undefined} */
+    let screenClaim;
+    // Native ACP can drop declarations containing unions. Use a simple
+    // transport envelope and keep the original tool validation.
+    const replyTool = acp ? acpReplyTool(names) : null;
+    const desktopTool = acp ? acpDesktopTool(names) : null;
+    const videoTool = acp ? acpVideoTool(names) : null;
+    const nativeTools = params.tools.filter(
+      ({ name }) =>
+        !(desktopTool && acpDesktopActions.has(name)) &&
+        !(videoTool && name === VIDEO_READ),
+    );
+    const entries = new Map(
+      [replyTool, desktopTool, videoTool].flatMap((tool) =>
+        tool ? [[tool.name, tool]] : [],
+      ),
+    );
     const server = http.createServer(async (req, res) => {
       const reply = (
         /** @type {number} */ status,
@@ -941,6 +1124,77 @@ export class AntigravityBackend {
         return reply(200, { alive: true });
       if (!live || params.signal.aborted)
         return reply(403, { error: "ANTIGRAVITY_TURN_INACTIVE" });
+      if (
+        videoContinuation &&
+        req.method === "POST" &&
+        req.url === "/video-frames"
+      ) {
+        const frames = videoFrames;
+        videoFrames = undefined;
+        try {
+          const contents = frames?.current() ? frames.contents : [];
+          if (frames) {
+            frames.setPending(false);
+            if (contents.length)
+              res.once("finish", () => frames.setPending(false, true));
+          }
+          return reply(200, { contents });
+        } catch {
+          return reply(200, { contents: [] });
+        }
+      }
+      if (
+        screenContinuation &&
+        req.method === "POST" &&
+        req.url === "/desktop-frame"
+      ) {
+        const frame = screenFrame;
+        screenFrame = undefined;
+        let image = null;
+        try {
+          if (frame?.current()) {
+            image = frame.image;
+            screenClaim = {
+              id: randomBytes(16).toString("hex"),
+              current: frame.current,
+              submitted: frame.submitted,
+            };
+          }
+        } catch {
+          // A revoked or expired frame must not leave this turn.
+        }
+        return reply(200, {
+          image,
+          ...(image && screenClaim && { receiptId: screenClaim.id }),
+        });
+      }
+      if (
+        screenContinuation &&
+        req.method === "POST" &&
+        req.url === "/desktop-frame-ack"
+      ) {
+        let body = "";
+        for await (const part of req) {
+          body += part;
+          if (body.length > 256) return reply(413, {});
+        }
+        let receiptId;
+        try {
+          ({ receiptId } = JSON.parse(body));
+        } catch {
+          return reply(400, {});
+        }
+        const claim = screenClaim;
+        if (!claim || receiptId !== claim.id) return reply(409, {});
+        screenClaim = undefined;
+        try {
+          if (live && !params.signal.aborted && claim.current())
+            claim.submitted?.();
+        } catch {
+          // An expired grant cannot confirm a late image.
+        }
+        return reply(200, {});
+      }
       if (req.method === "POST" && req.url === "/hook-denied") {
         // The trusted hook reports only a denial bit, never paths or arguments.
         hookDenied = true;
@@ -948,8 +1202,8 @@ export class AntigravityBackend {
       }
       if (req.method === "GET" && req.url === "/catalog")
         return reply(200, {
-          tools: params.tools,
-          nativeMcp: this.config.cliProtocol === "acp",
+          tools: [...nativeTools, ...entries.values()],
+          nativeMcp: acp,
           images: media.catalog(),
         });
       if (req.method !== "POST" || req.url !== "/call") return reply(404, {});
@@ -962,10 +1216,25 @@ export class AntigravityBackend {
           if (body.length > 1048576) return reply(413, {});
         }
         const value = JSON.parse(body);
+        let { name, arguments: args } = value;
         await inputSubmission;
-        if (!live || params.signal.aborted || !names.has(value.name))
+        if (!live || params.signal.aborted) return reply(403, {});
+        const entry = entries.get(name);
+        if (entry) {
+          const envelope = acpActionEnvelope.parse(args);
+          if (!entry.inputSchema.properties.name.enum.includes(envelope.name))
+            return reply(403, {});
+          name = envelope.name;
+          args = envelope.argumentsJson;
+        } else if (
+          (desktopTool && acpDesktopActions.has(name)) ||
+          (videoTool && name === VIDEO_READ)
+        )
           return reply(403, {});
-        spec = params.tools.find((tool) => tool.name === value.name);
+        if (!names.has(name)) return reply(403, {});
+        spec = params.tools.find((tool) => tool.name === name);
+        if (name === DESKTOP_DECISION && screenFrame)
+          return reply(200, acpScreenWaiting);
         const accepted = Promise.resolve().then(() => {
           if (
             cancelled ||
@@ -973,7 +1242,7 @@ export class AntigravityBackend {
             (!live && !terminalObserved)
           )
             throw Error("ABORTED");
-          return params.callTool(value.name, value.arguments || {});
+          return params.callTool(name, args || {});
         });
         pending.add(accepted);
         let result;
@@ -992,14 +1261,68 @@ export class AntigravityBackend {
               "conversation_read",
               "memory_read",
               "qq_wait_for_messages",
-            ].includes(value.name));
+            ].includes(name));
+        /** @type {typeof screenFrame} */
+        let frame;
+        /** @type {typeof videoFrames} */ let pendingVideo;
         const { wire: content, receipt } = await finalizeMcpOutput(
           params,
           result,
-          (value) => media.fromTool(value, params.signal),
+          (value) => {
+            if (videoContinuation && name === "video_read" && !value.isError) {
+              const current = value[mediaLease];
+              if (typeof current !== "function" || videoFrames)
+                throw Error("VIDEO_BUSY");
+              pendingVideo = {
+                contents: value.content,
+                current,
+                setPending: value[videoDelivery],
+              };
+              return {
+                content: [
+                  {
+                    type: "text",
+                    text: videoResponseGuide,
+                  },
+                ],
+              };
+            }
+            if (
+              !screenContinuation ||
+              name !== DESKTOP_SCREEN_VIEW ||
+              value.isError
+            )
+              return media.fromTool(value, params.signal);
+            const image = value.content.find(
+              (/** @type {any} */ item) =>
+                item.type === "image" && item.mimeType === "image/jpeg",
+            );
+            const current = value[mediaLease];
+            if (
+              typeof current !== "function" ||
+              typeof image?.data !== "string" ||
+              image.data.length > 65536
+            )
+              throw Error("DESKTOP_SCREEN_UNAVAILABLE");
+            frame = {
+              image: {
+                type: "image",
+                mimeType: image.mimeType,
+                data: image.data,
+              },
+              current,
+              submitted: value[mediaSubmitted],
+            };
+            return acpScreenWaiting;
+          },
           inlineChatInput ? 8192 : undefined,
         );
         if (!live || params.signal.aborted) return reply(403, {});
+        if (frame && !content.isError) screenFrame = frame;
+        if (pendingVideo && !content.isError) {
+          pendingVideo.setPending(true);
+          videoFrames = pendingVideo;
+        }
         res.once("finish", () => {
           if (live && !params.signal.aborted)
             params.commitToolOutput?.(receipt, toolOutputText(content));
@@ -1265,7 +1588,7 @@ export class AntigravityBackend {
         JSON.stringify({
           event: "user",
           message: {
-            content: params.prompt,
+            content: params.prompt + (params.appendPrompt?.() || ""),
             ...(this.config.cliProtocol === "acp"
               ? { inputImages: params.inputImages }
               : {}),
@@ -1374,6 +1697,8 @@ export class AntigravityBackend {
       diagnosticActive = false;
       live = false;
       rejectInput(Error("ABORTED"));
+      screenFrame = undefined;
+      screenClaim = undefined;
       try {
         media.close();
       } catch {

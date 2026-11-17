@@ -10,6 +10,11 @@ import {
   withExportManifest,
 } from "./export-format.mjs";
 import { migrateHomeSocial } from "../home/social-schema.mjs";
+import { initializeDesktopObservationSummaries } from "./desktop-observation-summaries.mjs";
+import {
+  initializeDesktopArchive,
+  isGroupConversation,
+} from "../home/desktop-archive.mjs";
 import { socialSafeExportRow, mergeProtection } from "./protection.mjs";
 import { withoutClosenessCache } from "../core/closeness.mjs";
 import { RECALL_NOTICE_BODY, recallAnnotation } from "./recalls.mjs";
@@ -201,6 +206,8 @@ export class MemoryStore {
           this.db.exec(`PRAGMA user_version=${INPUT_SCHEMA_VERSION}`);
         });
       migrateHomeSocial(this.db);
+      initializeDesktopArchive(this.db);
+      initializeDesktopObservationSummaries(this.db);
       this.due = new ConversationDue(this.db);
       this.transaction(() => this.due.initialize());
     } catch (error) {
@@ -444,7 +451,7 @@ class AgentMemory {
         : {}),
       privacy: row.conversation.startsWith("private:")
         ? "private-conversation"
-        : row.conversation.startsWith("group:")
+        : isGroupConversation(row.conversation)
           ? "group-conversation"
           : "internal",
       epistemic: transcript
@@ -483,7 +490,7 @@ class AgentMemory {
       protectedRepositories: parse(row.metadata).protectedRepositories || [],
     };
   }
-  search(q = {}, current = "") {
+  search(q = {}, current = "", { projectEvent } = {}) {
     recallScope(q.conversation, q.conversationType);
     const limit = num(q.limit, 10, 1, 50),
       offset = num(q.cursor?.eventOffset ?? q.offset, 0, 0, 10000000),
@@ -539,13 +546,19 @@ class AgentMemory {
     for (const [field, key] of [
       ["connection_id", "connectionId"],
       ["conversation", "conversation"],
-      ["sender_id", "person"],
       ["kind", "kind"],
     ])
       if (q[key]) {
         where.push(field + "=?");
         args.push(text(q[key], 100));
       }
+    if (q.person) {
+      const person = text(q.person, 100);
+      where.push(
+        "(sender_id=? OR (conversation='@desktop' AND json_extract(payload,'$.desktop.senderQq')=?))",
+      );
+      args.push(person, person);
+    }
     for (const [key, op] of [
       ["from", ">="],
       ["to", "<="],
@@ -566,12 +579,17 @@ class AgentMemory {
               `SELECT * FROM events WHERE ${where.join(" AND ")} ORDER BY seq DESC LIMIT ? OFFSET ?`,
             )
             .all(...args, limit + 1, q.cursor?.beforeSeq != null ? 0 : offset)
-            .map((r) => ({
-              ...this.event(r, current, true),
-              scene: this.corrections.scene(
-                sceneForMatch(this.db, this.agentId, r, sceneOptions),
-              ),
-            }));
+            .map((r) => {
+              const event = this.event(r, current, true);
+              if (projectEvent) return projectEvent(event);
+              return {
+                ...event,
+                scene: this.corrections.scene(
+                  sceneForMatch(this.db, this.agentId, r, sceneOptions),
+                ),
+              };
+            })
+            .filter(Boolean);
     // Separate pagination lanes prevent diary offsets from hiding message rows.
     let diaries = [];
     const diaryCeiling = q.cursor?.diaryCeiling || now();
@@ -1367,7 +1385,17 @@ class AgentMemory {
       .all(this.agentId, conversation, since)
       .filter((row) => {
         const payload = parse(row.payload);
-        if (actionDelivery(payload)) return false;
+        if (
+          actionDelivery(payload) ||
+          payload.mediaId ||
+          payload.audioId ||
+          payload.fileId ||
+          payload.atUserId ||
+          payload.requestedReplyTo ||
+          payload.replyTo ||
+          payload.eventIds
+        )
+          return false;
         if (
           connectionId &&
           (row.connection_id !== connectionId ||
@@ -1382,12 +1410,7 @@ class AgentMemory {
           if (
             row.connection_id !== connectionId ||
             row.sender_id !== accountId ||
-            payload.referenceNamespace !== namespace ||
-            payload.mediaId ||
-            payload.audioId ||
-            payload.atUserId ||
-            payload.requestedReplyTo ||
-            payload.eventIds
+            payload.referenceNamespace !== namespace
           )
             return false;
           const attempted = content(
@@ -1403,7 +1426,7 @@ class AgentMemory {
             attempted === echoContent
           );
         }
-        if (segments?.some((part) => part.type === "face")) return false;
+        if (segments?.some((part) => part.type !== "text")) return false;
         return !!want && squash(row.body) === want;
       });
     if (candidates.length !== 1) return null;

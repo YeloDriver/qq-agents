@@ -1,3 +1,4 @@
+import { DESKTOP_CONVERSATION } from "../home/desktop-decision.mjs";
 import { needsSubjectReview } from "./subject-inbox-sources.mjs";
 import { refreshAgentRhythm, rhythmStatus } from "./rhythm.mjs";
 import { roleRest, settleRoleRest, subjectInboxEnabled } from "./role-rest.mjs";
@@ -8,6 +9,7 @@ import { freezeEvidence } from "../memory/evidence.mjs";
 import { mergeProtection } from "../memory/protection.mjs";
 import { contextProtection, trackMindRecords } from "./protected-mind.mjs";
 import { recallBoundary } from "./recall-boundary.mjs";
+import { liveInput } from "./live-input.mjs";
 const terminal = new Set([
   "completed",
   "cancelled",
@@ -15,6 +17,8 @@ const terminal = new Set([
   "failed",
   "unknown",
 ]);
+const checksWithinDay = (state, at) =>
+  (state.checks || []).filter((t) => t > at - 86400000);
 const norm = (s) => s.trim().toLocaleLowerCase().replace(/\s+/g, " ");
 const GROWTH_CONSIDERATION_INTERVAL_MS = 86400000;
 export class SubjectCoordinator {
@@ -55,7 +59,7 @@ export class SubjectCoordinator {
               creationBaselineOrigin: "legacy-recovery",
             });
           const delivery = m.delivery("intent:" + i.id);
-          if (delivery) {
+          if (delivery && !i.reminder) {
             const at =
               i.contactChargedAt ??
               (Date.parse(delivery.created_at) || runtime.now());
@@ -98,7 +102,9 @@ export class SubjectCoordinator {
                 : "waiting",
               "process-recovery",
               {
-                eligibleAt: runtime.now() + a.subject.contactCooldownMs,
+                eligibleAt:
+                  runtime.now() +
+                  (i.reminder ? 0 : a.subject.contactCooldownMs),
                 ...(delivery
                   ? {
                       deliveryId: delivery.request_id,
@@ -133,7 +139,7 @@ export class SubjectCoordinator {
         .get(id, conversation).seq || 0
     );
   }
-  contactOpportunity(a, target) {
+  contactOpportunity(a, target, item) {
     const r = this.runtime,
       m = this.memory(a.id),
       s = m.state(SUBJECT),
@@ -146,10 +152,14 @@ export class SubjectCoordinator {
       this.targetAllowed(a, target) &&
       r.writable(a, target) &&
       !!r.transports.get(a.connectionId)?.connected &&
-      (m.state(target).proactiveCooldownUntil || 0) <= now &&
-      (s.lastContactAt || 0) + a.subject.contactCooldownMs <= now &&
-      (s.contacts || []).filter((t) => t > now - 86400000).length <
-        a.subject.maxContactsPerDay
+      (item?.reminder
+        ? item.reminder.wakeStartedAt != null &&
+          !r.subjectExecution.busy(a.id) &&
+          this.reminderAllowed(a, item)
+        : (m.state(target).proactiveCooldownUntil || 0) <= now &&
+          (s.lastContactAt || 0) + a.subject.contactCooldownMs <= now &&
+          (s.contacts || []).filter((t) => t > now - 86400000).length <
+            a.subject.maxContactsPerDay)
     );
   }
   save(id, value) {
@@ -162,9 +172,7 @@ export class SubjectCoordinator {
     const r = this.runtime,
       now = r.now(),
       s = this.memory(a.id).state(SUBJECT);
-    const checks = (s.checks || [])
-      .filter((t) => t > now - 86400000)
-      .sort((a, b) => a - b);
+    const checks = checksWithinDay(s, now).sort((a, b) => a - b);
     const limit = a.subject.maxChecksPerDay;
     // If the limit was lowered, more than one old check may need to expire.
     const budgetReadyAt =
@@ -199,6 +207,41 @@ export class SubjectCoordinator {
         ? nextEligibleAt
         : null,
     };
+  }
+  scheduleNextWake(ctx, { minutes, note }) {
+    const r = this.runtime,
+      a = r.assertActive(ctx);
+    if (ctx.conversation !== SUBJECT) throw Error("TOOL_DISABLED");
+    r.assertSafeOutput(ctx, note);
+    const m = this.memory(a.id),
+      state = m.state(SUBJECT),
+      nextCheckAt = r.now() + minutes * 60000;
+    if (checksWithinDay(state, nextCheckAt).length >= a.subject.maxChecksPerDay)
+      throw Error("SUBJECT_CHECK_BUDGET");
+    m.setState(SUBJECT, { ...state, nextCheckAt, nextCheckNote: note });
+    return { nextCheckAt };
+  }
+  beginOpportunity(a) {
+    const m = this.memory(a.id),
+      state = m.state(SUBJECT),
+      now = this.runtime.now(),
+      checks = checksWithinDay(state, now);
+    if (
+      !state.nextCheckAt ||
+      state.nextCheckAt > now ||
+      checks.length >= a.subject.maxChecksPerDay ||
+      roleRest(this.runtime, a) ||
+      rhythmStatus(this.runtime, a, true).state === "sleeping"
+    )
+      return null;
+    const { nextCheckNote, ...remaining } = state;
+    m.setState(SUBJECT, {
+      ...remaining,
+      nextCheckAt: now + a.subject.intervalMs,
+      checks: [...checks, now],
+      lastOpportunityAt: now,
+    });
+    return { nextCheckNote };
   }
   internalAllowed(a) {
     const r = this.runtime;
@@ -271,7 +314,96 @@ export class SubjectCoordinator {
       history: [...item.history, { status, reason, at: this.runtime.now() }],
     });
   }
-  create(ctx, args) {
+  reminderSource(a, target, eventId) {
+    const r = this.runtime;
+    const row = liveInput(r, a.id, target, eventId);
+    return row &&
+      a.ownerIds.includes(row.sender_id) &&
+      row.sender_id !== r.connection(a.connectionId).accountId &&
+      !JSON.parse(row.payload).redacted
+      ? row
+      : null;
+  }
+  reminderAllowed(a, item, ctx) {
+    const r = this.runtime;
+    return (
+      subjectInboxEnabled(a) &&
+      this.canAutoDisclose(a, item) &&
+      !roleRest(r, a) &&
+      rhythmStatus(r, a, true).state !== "sleeping" &&
+      this.targetAllowed(a, item.target) &&
+      r.writable(a, item.target, ctx) &&
+      !!this.reminderSource(a, item.target, item.reminder.eventId)
+    );
+  }
+  approveReminder(ctx, item) {
+    const r = this.runtime,
+      a = r.agent(ctx.agentId),
+      m = this.memory(a.id),
+      now = r.now();
+    const { dueAt, expiresAt } = item.reminder;
+    const { eventId, note } = item.proposal;
+    if (expiresAt <= now) throw Error("SUBJECT_REMINDER_EXPIRED");
+    if (!this.reminderSource(a, item.source, eventId))
+      throw Error("SUBJECT_REMINDER_SOURCE_DENIED");
+    const reminders = m.identity.list("intentions").filter((i) => i.reminder);
+    if (reminders.some((i) => i.reminder.eventId === eventId))
+      throw Error("SUBJECT_REMINDER_ALREADY_PLANNED");
+    if (reminders.some((i) => !terminal.has(i.status) && i.expiresAt > now))
+      throw Error("SUBJECT_REMINDER_PENDING");
+    if (
+      checksWithinDay(m.state(SUBJECT), Math.max(dueAt, now)).length >=
+      a.subject.maxChecksPerDay
+    )
+      throw Error("SUBJECT_CHECK_BUDGET");
+    return this.create(
+      ctx,
+      {
+        target: item.source,
+        topic: "管理员托付的提醒",
+        reason: note,
+        background:
+          "这是已批准的定时提醒。结合原始托付，在本会话送达一次简短提醒。",
+        evidence: [eventId],
+        eligibleAt: dueAt,
+        expiresAt,
+        expectsResponse: false,
+      },
+      { eventId, dueAt },
+    );
+  }
+  beginReminder(a, id) {
+    const m = this.memory(a.id),
+      item = m.identity.get("intentions", id),
+      now = this.runtime.now(),
+      state = m.state(SUBJECT),
+      checks = checksWithinDay(state, now);
+    if (
+      !item?.reminder ||
+      item.status !== "waiting" ||
+      item.reminder.wakeStartedAt != null ||
+      item.eligibleAt > now ||
+      item.expiresAt <= now ||
+      checks.length >= a.subject.maxChecksPerDay ||
+      !this.reminderAllowed(a, item)
+    )
+      return null;
+    m.store.transaction(() => {
+      this.save(a.id, {
+        ...item,
+        reminder: { ...item.reminder, wakeStartedAt: now },
+      });
+      m.setState(SUBJECT, { ...state, checks: [...checks, now] });
+    });
+    return {
+      target: item.target,
+      note: item.reason,
+      eventId: item.reminder.eventId,
+      instruction:
+        "管理员托付的提醒已到期，框架会把已批准的提醒交回来源 QQ 会话投递。",
+    };
+  }
+  create(ctx, args, reminder) {
     const r = this.runtime,
       a = r.agent(ctx.agentId),
       m = this.memory(a.id),
@@ -290,7 +422,11 @@ export class SubjectCoordinator {
     const duplicate = m.identity
       .list("intentions")
       .find(
-        (i) => !terminal.has(i.status) && norm(i.topic) === norm(args.topic),
+        (i) =>
+          !reminder &&
+          !i.reminder &&
+          !terminal.has(i.status) &&
+          norm(i.topic) === norm(args.topic),
       );
     if (duplicate) {
       recallBoundary(r, ctx).assert(duplicate);
@@ -304,6 +440,7 @@ export class SubjectCoordinator {
       createdAt: now,
       createdIn: ctx.conversation,
       ...args,
+      ...(reminder && { reminder }),
       createdAfterSeq: this.incomingCeiling(a.id, args.target),
       eligibleAt: args.eligibleAt || now,
       evidence: args.evidence || [],
@@ -334,7 +471,7 @@ export class SubjectCoordinator {
     trackMindRecords(this.runtime, ctx, [i], "intent");
     if (args.action === "cancel")
       return this.transition(ctx.agentId, i, "cancelled", args.reason);
-    if (!["waiting", "deferred"].includes(i.status))
+    if (i.reminder || !["waiting", "deferred"].includes(i.status))
       throw Error("INTENT_ALREADY_HANDED_OFF");
     const now = this.runtime.now(),
       eligibleAt =
@@ -353,6 +490,7 @@ export class SubjectCoordinator {
     if (i.revision !== args.expectedRevision) throw Error("REVISION_CONFLICT");
     i = { ...i, ...mergeProtection(i, contextProtection(r, ctx)) };
     trackMindRecords(r, ctx, [i], "intent");
+    if (args.action === "complete" && i.reminder) throw Error("INTENT_STATE");
     if (args.action === "complete") {
       if (
         !["awaiting-response", "handedoff", "deferred", "waiting"].includes(
@@ -398,7 +536,7 @@ export class SubjectCoordinator {
       ctx.activeIntentId = i.id;
       return this.transition(ctx.agentId, i, "selected", args.reason);
     }
-    if (args.action === "cancel")
+    if (args.action === "cancel" || i.reminder)
       return this.transition(ctx.agentId, i, "cancelled", args.reason);
     return this.transition(ctx.agentId, i, "deferred", args.reason, {
       eligibleAt: r.now() + r.agent(ctx.agentId).subject.contactCooldownMs,
@@ -416,6 +554,7 @@ export class SubjectCoordinator {
       !this.targetAllowed(a, i.target) ||
       !r.writable(a, i.target, ctx) ||
       i.expiresAt <= r.now() ||
+      (i.reminder && !this.reminderAllowed(a, i, ctx)) ||
       !["handedoff", "selected"].includes(i.status)
     )
       throw Error("INTENT_NO_LONGER_ALLOWED");
@@ -426,12 +565,17 @@ export class SubjectCoordinator {
     return i;
   }
   beforeDelivery(ctx, evidence = ctx) {
-    if (ctx.conversation === SUBJECT) throw Error("SUBJECT_CANNOT_SEND_QQ");
+    if (
+      ctx.conversation === SUBJECT ||
+      ctx.conversation === DESKTOP_CONVERSATION
+    )
+      throw Error("SUBJECT_CANNOT_SEND_QQ");
     if (ctx.intentOnly && !ctx.activeIntentId)
       throw Error("INTENT_DECISION_REQUIRED");
     if (!ctx.activeIntentId) return null;
     const i = this.assertFresh(ctx);
     trackMindRecords(this.runtime, evidence, [i], "intent");
+    if (i.reminder) return i;
     const s = this.memory(ctx.agentId).state(SUBJECT),
       a = this.runtime.agent(ctx.agentId),
       now = this.runtime.now();
@@ -466,7 +610,7 @@ export class SubjectCoordinator {
     );
   }
   reserveContact(ctx, item) {
-    if (!item || item.contactChargedAt !== undefined) return;
+    if (!item || item.reminder || item.contactChargedAt !== undefined) return;
     const m = this.memory(ctx.agentId),
       now = this.runtime.now(),
       a = this.runtime.agent(ctx.agentId);
@@ -505,6 +649,11 @@ export class SubjectCoordinator {
           ),
       )
       .map((x) => x.intentId);
+    for (const reason of reasons)
+      if (reason.subjectReminderId && ctx.conversation === SUBJECT) {
+        ctx.privateRead.add(`context:${reason.target}`);
+        ctx.privateRead.add(reason.eventId);
+      }
     ctx.intentOnly = reasons.length > 0 && reasons.every((x) => x.intentId);
     ctx.intentSnapshotSeq = m.state(ctx.conversation).lastReceivedSeq || 0;
     ctx.activityThroughSeq = Math.max(
@@ -562,7 +711,7 @@ export class SubjectCoordinator {
         this.transition(
           a.id,
           i,
-          "deferred",
+          i.reminder ? "cancelled" : "deferred",
           "target turn ended without delivery",
           { eligibleAt: this.runtime.now() + a.subject.contactCooldownMs },
         );
@@ -593,7 +742,7 @@ export class SubjectCoordinator {
             needsSubjectReview(i)
           ) &&
           this.canAutoDisclose(a, i) &&
-          this.contactOpportunity(a, i.target)
+          this.contactOpportunity(a, i.target, i)
         ) {
           const c = m.state(i.target);
           if (r.running.has(a.id + "|" + i.target)) continue;
@@ -613,7 +762,7 @@ export class SubjectCoordinator {
       }
       if (r.subjectInbox.dispatch(a)) continue;
       if (
-        !this.internalAllowed(a) ||
+        !r.writable(a, SUBJECT) ||
         roleRest(r, a) ||
         rhythmStatus(r, a, true).state === "sleeping" ||
         r.running.has(a.id + "|" + SUBJECT) ||
@@ -622,19 +771,35 @@ export class SubjectCoordinator {
       )
         continue;
       const s = m.state(SUBJECT);
+      const reminder = open.find(
+        (i) =>
+          i.reminder &&
+          i.reminder.wakeStartedAt == null &&
+          i.status === "waiting" &&
+          i.eligibleAt <= now &&
+          i.expiresAt > now &&
+          this.reminderAllowed(a, i),
+      );
+      if (
+        reminder &&
+        checksWithinDay(s, now).length < a.subject.maxChecksPerDay
+      ) {
+        r.trackJob(
+          r.wake(a.id, SUBJECT, {
+            reasons: [
+              { reason: "subject-reminder", subjectReminderId: reminder.id },
+            ],
+          }),
+          a.id,
+        );
+        continue;
+      }
       if (!s.nextCheckAt) {
         m.setState(SUBJECT, { ...s, nextCheckAt: now + a.subject.intervalMs });
         continue;
       }
       if (s.nextCheckAt > now) continue;
-      const checks = (s.checks || []).filter((t) => t > now - 86400000);
-      if (checks.length >= a.subject.maxChecksPerDay) continue;
-      m.setState(SUBJECT, {
-        ...s,
-        nextCheckAt: now + a.subject.intervalMs,
-        checks: [...checks, now],
-        lastOpportunityAt: now,
-      });
+      if (checksWithinDay(s, now).length >= a.subject.maxChecksPerDay) continue;
       // Busy chats outpace one batch an hour; reading the oldest first left
       // free time a day behind. Show the newest and let older rows be skipped.
       const activities = m.db

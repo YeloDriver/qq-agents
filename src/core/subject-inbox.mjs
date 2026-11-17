@@ -1,3 +1,9 @@
+import { DESKTOP_CONVERSATION } from "../home/desktop-decision.mjs";
+import {
+  isDesktopToolContext,
+  desktopRoleToolsEnabled,
+} from "../tools/desktop-policy.mjs";
+import { desktopProjectReadable } from "../tools/activities.mjs";
 import { createHash } from "node:crypto";
 import { homeRequestId } from "../home/policy.mjs";
 import {
@@ -10,6 +16,7 @@ import { isDeepStrictEqual } from "node:util";
 import { allowed } from "./config.mjs";
 import { contextProtection, trackMindRecords } from "./protected-mind.mjs";
 import { recallBoundary } from "./recall-boundary.mjs";
+import { presentationVersion } from "./input-review.mjs";
 import {
   beginRoleRest,
   roleRest,
@@ -24,7 +31,10 @@ const BATCH = 8;
 const BACKLOG_SLOTS = 2;
 const LIMIT = 64;
 const DAY = 86400000;
+const REMINDER_GRACE_MS = 15 * 60000;
 const chat = /^(group|private):\d+$/;
+const reminderExpired = (item, now) =>
+  item.reminder != null && item.reminder.expiresAt <= now;
 
 export class SubjectInbox {
   constructor(runtime) {
@@ -36,11 +46,21 @@ export class SubjectInbox {
   save(agentId, state) {
     this.runtime.memory.bind(agentId).setState(INBOX, state);
   }
+  sourceAllowed(agent, source) {
+    return source === DESKTOP_CONVERSATION
+      ? desktopRoleToolsEnabled(this.runtime.config, agent)
+      : allowed(agent, source, this.runtime.config);
+  }
   assertScope(ctx, subject) {
     const a = this.runtime.assertActive(ctx);
     if (
       !subjectInboxEnabled(a) ||
-      (subject ? ctx.conversation !== SUBJECT : !chat.test(ctx.conversation)) ||
+      (subject
+        ? ctx.conversation !== SUBJECT
+        : !chat.test(ctx.conversation) &&
+          !(
+            isDesktopToolContext(ctx) && this.sourceAllowed(a, ctx.conversation)
+          )) ||
       ctx.intentOnly ||
       ctx.scheduleRunId
     )
@@ -65,10 +85,19 @@ export class SubjectInbox {
     if (reference.type === "project") return identity.project(reference.id);
     return identity.notes(item.source).find((note) => note.id === reference.id);
   }
+  assertReference(a, ctx, item, reference) {
+    if (!reference) throw Error("RECORD_NOT_FOUND");
+    if (
+      item.source === DESKTOP_CONVERSATION &&
+      item.proposal.reference.type === "project" &&
+      !desktopProjectReadable(this.runtime, ctx, reference)
+    )
+      throw Error("SUBJECT_INBOX_SOURCE_DENIED");
+    this.assertSource(a, ctx, reference);
+  }
   take(ctx, a, item) {
     const reference = this.reference(a, item);
-    if (!reference) throw Error("RECORD_NOT_FOUND");
-    this.assertSource(a, ctx, reference);
+    this.assertReference(a, ctx, item, reference);
     ctx.privateRead.add(`context:${item.source}`);
     trackMindRecords(this.runtime, ctx, [reference]);
     return reference;
@@ -77,8 +106,15 @@ export class SubjectInbox {
     const a = this.assertScope(ctx, false),
       now = this.runtime.now();
     this.assertSource(a, ctx);
+    if (
+      isDesktopToolContext(ctx) &&
+      !["contact", "handoff"].includes(proposal.kind)
+    )
+      throw Error("TOOL_DISABLED");
     const state = this.state(a.id);
-    const items = state.items || [];
+    const items = (state.items || []).filter(
+      (item) => item.status !== "pending" || !reminderExpired(item, now),
+    );
     const id = `${ctx.conversation}/${requestId}`;
     const old = items.find((item) => item.id === id);
     if (
@@ -126,6 +162,34 @@ export class SubjectInbox {
       !this.runtime.subject.targetAllowed(a, proposal.target)
     )
       throw Error("PROACTIVE_TARGET_NOT_ENABLED");
+    let reminder;
+    if (proposal.kind === "reminder") {
+      const r = this.runtime;
+      const row = r.subject.reminderSource(
+        a,
+        ctx.conversation,
+        proposal.eventId,
+      );
+      const version = presentationVersion(r, ctx, proposal.eventId);
+      if (
+        !row ||
+        !version ||
+        ctx.presentedInput?.get(proposal.eventId) !== version
+      )
+        throw Error("SUBJECT_REMINDER_SOURCE_DENIED");
+      this.assertSource(
+        a,
+        ctx,
+        r.memory.bind(a.id).event(row, ctx.conversation),
+      );
+      if (!r.subject.targetAllowed(a, ctx.conversation))
+        throw Error("PROACTIVE_TARGET_NOT_ENABLED");
+      const dueAt =
+        Math.min(now, Date.parse(row.occurred_at)) + proposal.minutes * 60000;
+      const expiresAt = dueAt + REMINDER_GRACE_MS;
+      if (expiresAt <= now) throw Error("SUBJECT_REMINDER_EXPIRED");
+      reminder = { dueAt, expiresAt };
+    }
     const item = {
       id,
       revision: 1,
@@ -135,13 +199,12 @@ export class SubjectInbox {
       reviewAt: now,
       usefulUntil,
       proposal,
+      ...(reminder && { reminder }),
     };
     if (proposal.kind === "reflection") this.reflection(ctx, a, item);
     const reference = this.reference(a, item);
-    if (proposal.kind === "handoff") {
-      if (!reference) throw Error("RECORD_NOT_FOUND");
-      this.assertSource(a, ctx, reference);
-    }
+    if (proposal.kind === "handoff")
+      this.assertReference(a, ctx, item, reference);
     this.save(a.id, { ...state, items: [...items, item] });
     return { id, status: item.status };
   }
@@ -155,7 +218,8 @@ export class SubjectInbox {
         (item.status === "pending" ||
           (item.status === "accepted" && item.proposal.kind === "room")) &&
         (item.reviewAt == null || item.reviewAt <= now) &&
-        allowed(a, item.source, this.runtime.config),
+        !reminderExpired(item, now) &&
+        this.sourceAllowed(a, item.source),
     );
   }
   view(ctx, items, now) {
@@ -179,7 +243,9 @@ export class SubjectInbox {
       : this.feedbackItems(a, ctx.conversation, now);
     const page = items.slice(offset, offset + BATCH);
     return {
-      items: subject ? this.view(ctx, page, now) : page.map(sourceFeedback),
+      items: subject
+        ? this.view(ctx, page, now)
+        : page.map((item) => this.sourceReceipt(a, item)),
       nextOffset: offset + BATCH < items.length ? offset + BATCH : null,
     };
   }
@@ -210,6 +276,33 @@ export class SubjectInbox {
       more: pending.length - items.length,
     };
   }
+  sourceReceipt(a, item) {
+    const feedback = sourceFeedback(item);
+    const reminderId = item.receipt?.reminderIntentId;
+    if (reminderId) {
+      const memory = this.runtime.memory.bind(a.id);
+      const intent = memory.identity.get("intentions", reminderId);
+      const delivery = memory.delivery("intent:" + reminderId);
+      return {
+        ...feedback,
+        dueAt: item.reminder.dueAt,
+        expiresAt: item.reminder.expiresAt,
+        reminderStatus: intent?.status,
+        deliveryStatus: delivery?.status ?? "not-attempted",
+      };
+    }
+    const intentId = item.receipt?.contactIntentId;
+    if (item.source !== DESKTOP_CONVERSATION || !intentId) return feedback;
+    const row = this.runtime.memory.bind(a.id).delivery("intent:" + intentId);
+    return {
+      ...feedback,
+      contactIntentId: intentId,
+      deliveryStatus:
+        row?.conversation === item.proposal.target
+          ? row.status
+          : "not-attempted",
+    };
+  }
   feedbackItems(a, source, now) {
     const state = this.state(a.id);
     return [
@@ -223,7 +316,10 @@ export class SubjectInbox {
   }
   feedback(ctx, a) {
     if (
-      !chat.test(ctx.conversation) ||
+      (!chat.test(ctx.conversation) &&
+        !(
+          isDesktopToolContext(ctx) && this.sourceAllowed(a, ctx.conversation)
+        )) ||
       !ctx.allowedTools?.includes("subject_inbox_list")
     )
       return null;
@@ -247,7 +343,7 @@ export class SubjectInbox {
     ctx.subjectFeedbackOffered = items.map((item) =>
       JSON.stringify([item.id, item.status, item.decision, item.decidedAt]),
     );
-    return items.map(sourceFeedback);
+    return items.map((item) => this.sourceReceipt(a, item));
   }
   finish(ctx, outcome) {
     if (
@@ -522,10 +618,11 @@ export class SubjectInbox {
     if (args.id.startsWith("contact:"))
       return this.decideContact(ctx, a, args, now);
     const memory = r.memory.bind(a.id);
+    let reviewedReminder = false;
     const apply = () => {
       const state = this.state(a.id);
       const item = (state.items || []).find((value) => value.id === args.id);
-      if (!item || !allowed(a, item.source, r.config))
+      if (!item || !this.sourceAllowed(a, item.source))
         throw Error("RECORD_NOT_FOUND");
       if (item.status !== "pending") {
         if (item.status === "accepted" && item.proposal.kind === "reflection") {
@@ -567,6 +664,16 @@ export class SubjectInbox {
           expectsResponse: false,
         });
         receipt = { contactIntentId: intent.id };
+      } else if (
+        args.action === "accept" &&
+        item.proposal.kind === "reminder"
+      ) {
+        const intent = r.subject.approveReminder(ctx, item);
+        receipt = {
+          reminderIntentId: intent.id,
+          dueAt: item.reminder.dueAt,
+          expiresAt: item.reminder.expiresAt,
+        };
       } else if (args.action === "take" && item.proposal.kind === "handoff") {
         reference = this.take(ctx, a, item);
       } else if (args.action === "focus" && item.proposal.kind === "focus") {
@@ -599,7 +706,7 @@ export class SubjectInbox {
         if (!queued.result.queued) throw Error("INTENT_STATE");
         receipt = { socialStatus: "queued" };
       } else if (args.action === "defer") {
-        this.checkReviewTime(args.reviewAt, now);
+        this.checkReviewTime(args.reviewAt, now, item.reminder?.expiresAt);
       } else if (args.action !== "dismiss") {
         throw Error("INTENT_STATE");
       }
@@ -630,6 +737,7 @@ export class SubjectInbox {
           ...recent,
         ],
       });
+      reviewedReminder = item.proposal.kind === "reminder";
       return {
         id: next.id,
         revision: next.revision,
@@ -638,7 +746,11 @@ export class SubjectInbox {
         ...(reference ? { reference } : {}),
       };
     };
-    return args.action === "social" ? apply() : memory.store.transaction(apply);
+    const result =
+      args.action === "social" ? apply() : memory.store.transaction(apply);
+    if (reviewedReminder && ctx.subjectChecklist)
+      ctx.subjectChecklist.reviewedReminder = true;
+    return result;
   }
   rest(ctx, args) {
     const a = this.assertScope(ctx, true);

@@ -7,6 +7,8 @@ import { createHash } from "node:crypto";
 import { currentHumanRequest } from "./input-progress.mjs";
 import { publicUrl } from "../apps/urls.mjs";
 import { privateGithubSources } from "../github/policy.mjs";
+import { isGroupConversation } from "../home/desktop-archive.mjs";
+import { DESKTOP_BROWSER_CONTROL } from "../tools/names.mjs";
 
 const stable = (v) => JSON.stringify(sort(v));
 function sort(v) {
@@ -32,7 +34,7 @@ export function sourceClass(runtime, ctx, id) {
   if (id.startsWith("context:"))
     return id.startsWith("context:private:")
       ? "private-conversation"
-      : id.startsWith("context:group:")
+      : isGroupConversation(id.slice("context:".length))
         ? "group-conversation"
         : "internal";
   const m = runtime.memory.bind(ctx.agentId);
@@ -57,7 +59,7 @@ export function sourceClass(runtime, ctx, id) {
     const source = app?.source?.conversation || row.conversation;
     return source.startsWith("private:")
       ? "private-conversation"
-      : source.startsWith("group:")
+      : isGroupConversation(source)
         ? "group-conversation"
         : "internal";
   }
@@ -152,13 +154,31 @@ export function assertCredentials(runtime, ctx, request) {
   for (const url of raw.match(/https?:\/\/[^\s"<>]+/g) || [])
     publicRequestUrl(url);
 }
+function publicUrlRequest(ctx, tool) {
+  return (
+    tool === "web_fetch" ||
+    (tool === DESKTOP_BROWSER_CONTROL && ctx.runtimeKind === "desktop")
+  );
+}
+
 // Authority comes from a visible transport-authenticated human message, never a model flag.
-export function requestedByHuman(runtime, ctx, request, eventId) {
+export function requestedByHuman(
+  runtime,
+  ctx,
+  request,
+  eventId,
+  matchesHumanInput,
+) {
   const row = eventId && currentHumanRequest(runtime, ctx, eventId);
   if (!row) return false;
   const text = row.body.trim();
   const { tool, args } = request;
-  if (tool === "web_fetch" || tool === "app_read" || tool === "app_comments") {
+  if (tool === "video_read") return matchesHumanInput?.(row, args) === true;
+  if (
+    publicUrlRequest(ctx, tool) ||
+    tool === "app_read" ||
+    tool === "app_comments"
+  ) {
     const urls = text.match(/https?:\/\/[^\s<>"'，。！？、）]+/g) || [];
     return urls.some((url) => {
       try {
@@ -227,7 +247,7 @@ function autonomouslyAllowed(runtime, ctx, request) {
   const agent = runtime.agent(ctx.agentId);
   if (agent.network?.autonomous !== true) return false;
   if (request.tool.startsWith("github_")) return agent.github?.enabled === true;
-  if (request.tool === "web_fetch") {
+  if (publicUrlRequest(ctx, request.tool)) {
     publicRequestUrl(request.args.url);
     return true;
   }
@@ -256,7 +276,7 @@ export function authorizeExternal(
   runtime,
   ctx,
   request,
-  { requestEventId, fixed = false, privateRepository } = {},
+  { requestEventId, fixed = false, privateRepository, matchesHumanInput } = {},
 ) {
   runtime.assertActive(ctx);
   assertNoSocialDisclosure(runtime, ctx);
@@ -286,9 +306,15 @@ export function authorizeExternal(
       privateRepository &&
       githubSources.every((repo) => repo === privateRepository)
     );
-  const requested = requestedByHuman(runtime, ctx, request, requestEventId);
+  const requested = requestedByHuman(
+    runtime,
+    ctx,
+    request,
+    requestEventId,
+    matchesHumanInput,
+  );
   const configured =
-    request.tool === "web_fetch" &&
+    publicUrlRequest(ctx, request.tool) &&
     (runtime.agent(ctx.agentId).network?.publicUrls || []).some((url) => {
       try {
         return publicRequestUrl(url) === publicRequestUrl(request.args.url);

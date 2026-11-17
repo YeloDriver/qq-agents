@@ -1,3 +1,8 @@
+import { DESKTOP_CONVERSATION } from "../home/desktop-decision.mjs";
+import { qqVideoAvailable } from "../video/policy.mjs";
+import { desktopToolAvailable } from "./desktop-policy.mjs";
+import { DESKTOP_VISIT_TOOL } from "../home/desktop-visits.mjs";
+import { DESKTOP_INVITATION_TOOL } from "../home/desktop-invitations.mjs";
 import {
   HOME_INTENT_TOOLS,
   HOME_READ_TOOLS,
@@ -6,6 +11,18 @@ import {
 import { SOCIAL_TOOLS } from "../home/social-tool-names.mjs";
 import { subjectInboxEnabled } from "../core/role-rest.mjs";
 import { z } from "zod";
+import {
+  DESKTOP_ACTIVITY_DECISION,
+  DESKTOP_DECISION,
+  DESKTOP_HISTORY,
+  DESKTOP_MEMORY_TOOLS,
+  DESKTOP_SCREEN_VIEW,
+  DESKTOP_NATIVE_CONTROL,
+  DESKTOP_BROWSER_CONTROL,
+  DESKTOP_BODY_CONTROL,
+  FUNCTIONAL_AGENT_RESULT,
+} from "./names.mjs";
+import { memoryRecallPolicy } from "../core/functional-agents.mjs";
 import { toolSpecs } from "./specs.mjs";
 import { canUseDraftTool } from "../core/draft-input.mjs";
 import { profileConversation } from "../core/profile.mjs";
@@ -53,7 +70,7 @@ export function parseMcpEntry(name, input) {
 export function scopedCatalog(runtime, ctx, input) {
   const args = discoveryInput.parse(input),
     a = runtime.assertActive(ctx);
-  const current = runtime.toolsFor(a, ctx.conversation);
+  const current = runtime.toolsForContext(a, ctx);
   const allowed = (ctx.allowedTools || current).filter((n) =>
     current.includes(n),
   );
@@ -61,8 +78,22 @@ export function scopedCatalog(runtime, ctx, input) {
     throw Error("TOOL_DISABLED");
   const names = args.names || allowed.slice(args.offset, args.offset + 20);
   return {
-    network: { autonomous: a.network?.autonomous === true },
-    tools: toolSpecs(names).map((s) =>
+    network: {
+      autonomous:
+        ctx.runtimeKind !== "functional-agent" &&
+        ctx.runtimeKind !== "desktop" &&
+        a.network?.autonomous === true,
+    },
+    tools: toolSpecs(names, {
+      desktopBodyV2: runtime.desktopVisits.client?.bodyProtocol === 2,
+      desktopBodyCrossDisplay:
+        runtime.desktopVisits.client?.bodyCrossDisplay === true,
+      desktopBodyInteractions: runtime.desktopVisits.interactionsAvailable(),
+      desktopPublicWave: runtime.desktopVisits.publicBodyAvailable(),
+      desktopWindowApproach: Boolean(
+        runtime.desktopVisits.body.windowApproachGrant(ctx),
+      ),
+    }).map((s) =>
       args.names ? s : { name: s.name, description: s.description },
     ),
     total: allowed.length,
@@ -73,7 +104,39 @@ export function scopedCatalog(runtime, ctx, input) {
   };
 }
 
-export function toolAvailable(agent, name, conversation) {
+export function toolAvailable(agent, name, conversation, config) {
+  if (name === DESKTOP_VISIT_TOOL || name === DESKTOP_INVITATION_TOOL)
+    return conversation === "@subject";
+  if (
+    name === DESKTOP_ACTIVITY_DECISION ||
+    name === DESKTOP_DECISION ||
+    name === DESKTOP_HISTORY ||
+    name === FUNCTIONAL_AGENT_RESULT
+  )
+    return false;
+  if (conversation === DESKTOP_CONVERSATION) {
+    if (DESKTOP_MEMORY_TOOLS.includes(name))
+      return (
+        config?.desktopHome?.enabled === true && agent.tools.includes(name)
+      );
+    return Boolean(config && desktopToolAvailable(agent, name, config));
+  }
+  if (
+    name === DESKTOP_SCREEN_VIEW ||
+    name === DESKTOP_NATIVE_CONTROL ||
+    name === DESKTOP_BROWSER_CONTROL ||
+    name === DESKTOP_BODY_CONTROL
+  )
+    return false;
+  if (name === "video_read")
+    return qqVideoAvailable(agent, conversation, config);
+  if (name === "memory_recall")
+    return Boolean(config && memoryRecallPolicy(agent, conversation, config));
+  if (name === "subject_next_wake")
+    return (
+      conversation === "@subject" &&
+      (agent.subject.enabled || agent.behavior.proactive.enabled)
+    );
   if (name.startsWith("subject_inbox_") || name === "subject_rest")
     return (
       subjectInboxEnabled(agent) &&

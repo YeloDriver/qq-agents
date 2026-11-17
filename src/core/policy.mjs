@@ -29,11 +29,21 @@ export const behaviorSchema = z
       .strict()
       .prefault({}),
     focusedGroupReply: z.boolean().default(false),
+    focusedGroupMentionReply: z.boolean().default(false),
+    optionalGroupBacklog: z.boolean().default(false),
+    compactChatGroups: z.array(z.string().regex(/^\d{5,12}$/)).default([]),
+    compactChatInstructionGroups: z
+      .array(z.string().regex(/^\d{5,12}$/))
+      .default([]),
+    relationshipRecallGroups: z
+      .array(z.string().regex(/^\d{5,12}$/))
+      .default([]),
     batchWindowMs: ms(0, 60000, 0),
     batchMaxMs: ms(0, 60000, 0),
     maxWakePerMinute: ms(1, 60, 6),
     maxWakePerHour: ms(1, 360, 60),
     noActionLimit: ms(1, 10, 3),
+    replyCheckEnabled: z.boolean().default(false),
     replyCheckMs: ms(1000, 3600000, 30000),
     turnTimeoutMs: ms(60000, 7200000, 1800000),
     preSleepWaitMs: ms(0, 600000, 300000),
@@ -355,3 +365,27 @@ export const filesSchema = z
   .strict()
   .prefault({})
   .refine((p) => p.maxTotalBytes >= p.maxBytes, "FILE_QUOTA_TOO_SMALL");
+
+/** @param {{privateLikeGroups?: string[]}} config @param {string} conversation */
+export function isPrivateLikeGroup(config, conversation) {
+  return (
+    String(conversation).startsWith("group:") &&
+    (config.privateLikeGroups || []).includes(String(conversation).slice(6))
+  );
+}
+
+/** @param {{allow: {groups: string[]}}} agent @param {{privateLikeGroups?: string[]}} config */
+export function allowedGroups(agent, config) {
+  return [
+    ...new Set([...agent.allow.groups, ...(config.privateLikeGroups || [])]),
+  ];
+}
+
+/** @param {{allow: {groups: string[], users: string[]}}} agent @param {string} conversation @param {{privateLikeGroups?: string[]}} [config] */
+export function allowed(agent, conversation, config = {}) {
+  const [kind, target] = String(conversation).split(":");
+  return kind === "group"
+    ? agent.allow.groups.includes(target) ||
+        isPrivateLikeGroup(config, conversation)
+    : kind === "private" && agent.allow.users.includes(target);
+}

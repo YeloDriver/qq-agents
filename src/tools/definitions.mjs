@@ -13,6 +13,24 @@ import { fileDefinitions } from "./file-tools.mjs";
 import { savedMediaDefinitions } from "./saved-media.mjs";
 import { screenshotDefinitions } from "./screenshots.mjs";
 import { z } from "zod";
+import { videoDefinitions } from "../video/tools.mjs";
+import {
+  DESKTOP_ACTIVITY_DECISION,
+  DESKTOP_DECISION,
+  DESKTOP_HISTORY,
+  DESKTOP_SCREEN_VIEW,
+  DESKTOP_NATIVE_CONTROL,
+  DESKTOP_BROWSER_CONTROL,
+  DESKTOP_BODY_CONTROL,
+  FUNCTIONAL_AGENT_RESULT,
+} from "./names.mjs";
+import { browserActionSchema } from "../home/desktop-browser.mjs";
+import { interactiveBodyActionSchema } from "../home/desktop-body-protocol.mjs";
+import { nativeActionSchema } from "../home/desktop-native.mjs";
+import {
+  desktopActivityDecisionDefinition,
+  desktopDecisionDefinition,
+} from "../home/desktop-decision.mjs";
 import { qqSegmentsSchema } from "./qq-message.mjs";
 import { legacyDefinitions } from "./legacy.mjs";
 import { homeDefinitions } from "./home.mjs";
@@ -64,6 +82,50 @@ const animation = z
   .strict()
   .optional();
 export const definitions = {
+  [DESKTOP_ACTIVITY_DECISION]: desktopActivityDecisionDefinition,
+  [DESKTOP_DECISION]: desktopDecisionDefinition,
+  [DESKTOP_HISTORY]: [
+    "在桌面房间里按页回看公开对话。用 nextBeforeSeq 继续向前。回看不表示当时在场，也不作为本轮新消息。",
+    z.object({ beforeSeq: z.number().int().positive().optional() }).strict(),
+  ],
+  [DESKTOP_SCREEN_VIEW]: [
+    "按需查看管理员为你选定的一个本机窗口或显示器。画面属于当前桌面回合，只用来回应当前桌面对话。每回合最多取得一次截图。",
+    z.object({}).strict(),
+  ],
+  [DESKTOP_NATIVE_CONTROL]: [
+    "在管理员本机授权的窗口中操作。先 observe 获取本轮元素引用，再 click、set-value 替换字段或 scroll。每次操作后重新观察。投递未确认时不要自动重试。",
+    nativeActionSchema,
+  ],
+  [DESKTOP_BODY_CONTROL]: [
+    "按本轮权限控制自己的桌宠，移动仅限同屏。state 读取位置和空间快照，move 可用 door、seat 或快照中的角落、在场角色附近及受限坐标。结构化目标要附快照的 layoutVersion。pose 调整朝向或站立、坐下、张望。stop 停止，status 用原 requestId 查询本轮结果。等待 completed 才能确认完成。手动接管、取消或结果未知时，不换 ID 重试。",
+    interactiveBodyActionSchema,
+  ],
+  [DESKTOP_BROWSER_CONTROL]: [
+    "在管理员授权的独立网页会话内操作。先 navigate 到指定网址或 observe 获取本轮元素引用，再 click 或 fill。只处理授权站点的静态公开网页，fill 只填写当前页面。close 关闭本地会话。",
+    browserActionSchema,
+  ],
+  [FUNCTIONAL_AGENT_RESULT]: [
+    "提交本次查证选中的证据记录 ID。选中证据时，contribution 用一句短话说明它补上了当前对话缺的什么。没有新增信息就提交空数组，省略 contribution。",
+    z
+      .object({
+        evidenceIds: z.array(str.min(1).max(120)).max(2),
+        contribution: z
+          .string()
+          .trim()
+          .min(1)
+          .max(80)
+          .regex(/^[^\r\n\u2028\u2029]+$/u)
+          .optional(),
+      })
+      .strict()
+      .refine(
+        ({ evidenceIds, contribution }) =>
+          Boolean(evidenceIds.length) === Boolean(contribution),
+        {
+          message: "有证据时须说明补充的信息，空结果省略说明",
+        },
+      ),
+  ],
   qq_recall: [
     "撤回自己在当前聊天刚确认发出的消息。messageRef 用记录 ID 或本会话消息号；默认限 110 秒、每小时 3 次。超时或未知结果不可换 requestId 重试，撤回不恢复回复额度，原始经历保留。",
     z
@@ -83,6 +145,7 @@ export const definitions = {
   ...draftDefinitions,
   ...fileDefinitions,
   ...savedMediaDefinitions,
+  ...videoDefinitions,
   ...screenshotDefinitions,
   ...appDefinitions,
   ...gameDefinitions,
@@ -131,6 +194,16 @@ export const definitions = {
         maxChars: budget,
       })
       .strict(),
+  ],
+  memory_recall: [
+    "主动委托记忆 Agent 查证本轮来信涉及的旧事。query 写要核对的问题，cue 可填来信中的短原文，两者至少填一项。只填 cue 时须匹配原文；同时给 query 时可按问题查。no-cue 表示委托未启动，empty 表示已查证但没有可补充的信息。每轮可发起一次。",
+    z
+      .object({
+        cue: z.string().trim().min(2).max(120).optional(),
+        query: z.string().trim().min(2).max(240).optional(),
+      })
+      .strict()
+      .refine(({ cue, query }) => cue || query),
   ],
   memory_related: [
     "读取同一来源里明确引用/撤回关系，可跨越很长时间。更正与同意仍需读原文判断；无关系不代表没有后续。按 nextAfterSeq 继续。",
@@ -223,12 +296,13 @@ export const definitions = {
       .strict(),
   ],
   qq_delivery_status: [
-    "只读查询本角色当前聊天的投递账本，默认只看 pending/unknown；可按 nextOffset 分页，unresolvedOnly=false 查看其他结果。按发送回执或 draft.items.requestId 中的实际投递编号核对；创建编号用于查询原稿件。不发送、不重试、不确认状态，不可换编号重发未知结果。",
+    "查询本角色当前聊天的投递账本，默认只列 pending/unknown，并尝试向网关核对同群的未知投递。latest 为最近更新的回执。可用 verifyRequestId 指定实际投递编号。只有可验证的回执会补记成功。创建编号用于查询原稿件。未知请求仍受防重发保护。",
     z
       .object({
         offset: z.number().int().min(0).optional(),
         limit,
         unresolvedOnly: z.boolean().optional(),
+        verifyRequestId: str.optional(),
       })
       .strict(),
   ],

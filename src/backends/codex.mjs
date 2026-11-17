@@ -6,13 +6,17 @@ import {
   codexTurnFailure,
   BackendTurnFailure,
   beforeSessionInput,
+  sessionWasUnchanged,
   SessionUnavailableFailure,
 } from "./turn-failure.mjs";
 import path from "node:path";
 import { CodexRpc } from "../../vendor/local-bridge/codex-rpc.mjs";
 import { ExternalTools } from "./external.mjs";
+import { videoDelivery, videoResponseGuide } from "../video/policy.mjs";
+import { mediaLease } from "../tools/media-lease.mjs";
 import { mcpResult } from "../tools/index.mjs";
 import { safeToolFailure } from "../tools/errors.mjs";
+import { DESKTOP_SCREEN_VIEW } from "../tools/names.mjs";
 import {
   sessionSignature,
   assertSession,
@@ -20,10 +24,16 @@ import {
 } from "./session-contract.mjs";
 import { readGeneratedImage } from "./generated-image-file.mjs";
 import { buildChildEnv } from "../core/child-env.mjs";
+import { taskkillTree } from "../core/windows-process.mjs";
 import crossSpawn from "cross-spawn";
-import { execFileSync } from "node:child_process";
 
 const MAX_TOOL_RESPONSE_BYTES = 65536;
+const desktopVisualNamespace = "qq_desktop_visual";
+
+/** @param {import("./session-contract.mjs").ToolSpec[]} tools */
+function hasDesktopScreen(tools) {
+  return tools.some(({ name }) => name === DESKTOP_SCREEN_VIEW);
+}
 
 /** @param {number|string} id @param {ReturnType<typeof mcpResult>} result */
 function codexToolOutput(id, result) {
@@ -65,18 +75,6 @@ function codexToolError(value) {
   };
 }
 
-/** @param {number} pid */
-function taskkillTree(pid) {
-  execFileSync(
-    path.join(
-      process.env.SystemRoot || "C:\\Windows",
-      "System32",
-      "taskkill.exe",
-    ),
-    ["/pid", String(pid), "/T", "/F"],
-    { stdio: "ignore", windowsHide: true, timeout: 10000 },
-  );
-}
 /**
  * Windows launcher for Codex. cross-spawn starts `codex.cmd` through cmd.exe,
  * so the child is that wrapper and kill() would leave the app-server running
@@ -190,7 +188,13 @@ export class CodexBackend {
   async ready() {
     if (!this.readyPromise)
       this.readyPromise = (async () => {
-        await this.rpc.start();
+        const initialized = await this.rpc.start();
+        const version = /^qq_bridge_codex\/(\d+)\.(\d+)\.\d+/.exec(
+          initialized?.userAgent || "",
+        );
+        // Older app-servers accept only flat dynamic tool declarations.
+        this.desktopVisualDirect =
+          !!version && (Number(version[1]) > 0 || Number(version[2]) >= 167);
         const auth = await this.rpc.request("account/read", {
           refreshToken: false,
         });
@@ -261,7 +265,7 @@ export class CodexBackend {
       r.onBackendTurn?.({ turnId: p.turn.id });
     }
     if (method === "turn/completed") {
-      if (r.submitInput && !r.inputSubmitted) {
+      if (r.submitInput && r.awaitingReceipt) {
         r.earlyCompletions.set(p.turn.id, p);
         return;
       }
@@ -305,17 +309,30 @@ export class CodexBackend {
       failed = true;
     }
     if (!active()) return this.rpc.reject(id);
-    const encode = (/** @type {any} */ value) =>
-      codexToolOutput(
-        id,
-        failed
-          ? codexToolError(
-              value instanceof Error || value === original
-                ? safeToolFailure(value)
-                : value,
-            )
-          : mcpResult(value),
-      );
+    /** @type {any} */
+    let pendingVideo;
+    const encode = (/** @type {any} */ value) => {
+      let output = failed
+        ? codexToolError(
+            value instanceof Error || value === original
+              ? safeToolFailure(value)
+              : value,
+          )
+        : mcpResult(value);
+      if (p.tool === "video_read" && !output.isError) {
+        if (r.videoFrames || typeof value[mediaLease] !== "function")
+          throw Error("VIDEO_BUSY");
+        pendingVideo = {
+          current: value[mediaLease],
+          content: output.content,
+          setPending: value[videoDelivery],
+        };
+        output = mcpResult({
+          notice: videoResponseGuide,
+        });
+      }
+      return codexToolOutput(id, output);
+    };
     try {
       const { wire, receipt } = r.finalizeToolOutput
         ? await r.finalizeToolOutput(original, {
@@ -325,6 +342,10 @@ export class CodexBackend {
           })
         : { wire: encode(original).wire };
       if (!active()) return this.rpc.reject(id);
+      if (pendingVideo) {
+        pendingVideo.setPending(true);
+        r.videoFrames = pendingVideo;
+      }
       this.rpc.respond(
         wire.id,
         wire.result,
@@ -351,10 +372,23 @@ export class CodexBackend {
   }
   /** @param {import("./session-contract.mjs").ToolSpec[]} tools */
   sessionSignature(tools) {
+    if (hasDesktopScreen(tools))
+      return sessionSignature(
+        {
+          config: this.config,
+          sessionProtocol: "desktop-visual-v1",
+        },
+        tools,
+      );
     return sessionSignature(this, tools);
   }
   /** @param {StoredSession | null | undefined} session @param {import("./session-contract.mjs").ToolSpec[]} tools @param {import("./session-contract.mjs").SessionContract} [previous] */
   acceptsSession(session, tools, previous) {
+    if (hasDesktopScreen(tools))
+      return (
+        session?.backend === "codex" &&
+        session.signature === this.sessionSignature(tools)
+      );
     return acceptsSession(this, session, tools);
   }
   /** @param {{windowId?: string, actorGeneration?: string}} [filter] */
@@ -362,15 +396,28 @@ export class CodexBackend {
     await closeSocialSessions(this, filter);
   }
   /** @param {any} params */
+  async runDesktop(params) {
+    return this.runIsolated(params, "desktop");
+  }
+  /** @param {any} params */
   async runSocial(params) {
-    return runNativeSocial(this, params, async (session) => {
-      if (!session) return;
-      try {
-        await this.rpc.request("thread/archive", { threadId: session.id });
-      } catch {
-        throw Error("SOCIAL_CONTEXT_FINALIZATION_FAILED");
-      }
-    });
+    return this.runIsolated(params, "social");
+  }
+  /** @param {any} params @param {"social" | "desktop"} surface */
+  async runIsolated(params, surface) {
+    return runNativeSocial(
+      this,
+      params,
+      async (session) => {
+        if (!session) return;
+        try {
+          await this.rpc.request("thread/archive", { threadId: session.id });
+        } catch {
+          throw Error("SOCIAL_CONTEXT_FINALIZATION_FAILED");
+        }
+      },
+      surface,
+    );
   }
   /** @param {RunParams} params */
   async run({
@@ -388,6 +435,7 @@ export class CodexBackend {
     finalizeToolOutput,
     commitToolOutput,
     beforeInputSubmitted,
+    appendPrompt,
     onImageSession,
     onGeneratedImage,
     onImageError,
@@ -395,6 +443,7 @@ export class CodexBackend {
     protectedWork = false,
     game = false,
     social = false,
+    desktop = false,
   }) {
     const policy =
       protectedWork || game || social
@@ -412,6 +461,29 @@ export class CodexBackend {
     assertSession(session, "codex", signature);
     await beforeSessionInput(session, () => this.ready());
     if (signal.aborted) throw Error("ABORTED");
+    const hasScreen = desktop && hasDesktopScreen(tools);
+    const directScreen = hasScreen && this.desktopVisualDirect;
+    const nativeSignature = hasScreen
+      ? directScreen
+        ? "desktop-screen-direct"
+        : "desktop-screen-flat"
+      : undefined;
+    if (
+      session &&
+      nativeSignature &&
+      session.nativeSignature !== nativeSignature
+    )
+      throw new SessionUnavailableFailure("CODEX_SESSION_UNAVAILABLE");
+    if (directScreen) {
+      // Model-selected code mode serializes nested tool outputs as text.
+      // Keep the screenshot's image block on the direct model tool route.
+      Object.assign(policy, {
+        "features.code_mode": {
+          enabled: false,
+          direct_only_tool_namespaces: [desktopVisualNamespace],
+        },
+      });
+    }
     if (social) {
       // Empty MCP tables merge with inherited config; disable each effective
       // server explicitly instead of assuming mcp_servers={} removes it.
@@ -465,16 +537,28 @@ export class CodexBackend {
           instructions || "你是独立 QQ 人格，只通过启用的 QQ 发送工具投递。",
         developerInstructions:
           "只使用本回合提供的工具。不得访问本机开发环境。不要在文本中泄露能力凭据。",
-        dynamicTools: tools.map((t) => ({
-          name: t.name,
-          description: t.description,
-          inputSchema: t.inputSchema,
-        })),
+        dynamicTools: tools.map(({ name, description, inputSchema }) => {
+          const tool = { name, description, inputSchema };
+          if (!directScreen) return tool;
+          const declaration = { type: "function", ...tool };
+          if (name !== DESKTOP_SCREEN_VIEW) return declaration;
+          return {
+            type: "namespace",
+            name: desktopVisualNamespace,
+            description: "Current-turn desktop image observations",
+            tools: [declaration],
+          };
+        }),
         config: policy,
         experimentalRawEvents: false,
       });
       threadId = /** @type {string} */ (r.thread.id);
-      saveSession({ backend: "codex", id: threadId, signature });
+      saveSession({
+        backend: "codex",
+        id: threadId,
+        signature,
+        ...(nativeSignature && { nativeSignature }),
+      });
     }
     if (signal.aborted) throw Error("ABORTED");
     if (recovery && !(await this.recoveryReady(threadId, recovery)))
@@ -484,7 +568,7 @@ export class CodexBackend {
     let resolve = /** @type {any} */ (undefined);
     /** @type {(reason?: unknown) => void} */
     let reject = /** @type {any} */ (undefined);
-    const done = new Promise((r, j) => {
+    let done = new Promise((r, j) => {
       resolve = r;
       reject = j;
     });
@@ -501,6 +585,11 @@ export class CodexBackend {
       finalizeToolOutput,
       commitToolOutput,
       inputSubmitted: false,
+      awaitingReceipt: true,
+      videoFrames:
+        /** @type {{current: () => boolean, content: any[], setPending: (pending: boolean, submitted?: boolean) => void} | undefined} */ (
+          undefined
+        ),
       earlyCompletions: new Map(),
       submitInput: () => {
         if (active.inputSubmitted || signal.aborted) return;
@@ -516,47 +605,100 @@ export class CodexBackend {
         void this.rpc
           .request("turn/interrupt", { threadId, turnId: active.turnId })
           .catch(() => {});
-      reject(Error("ABORTED"));
+      active.reject(Error("ABORTED"));
     };
     signal.addEventListener("abort", abort, { once: true });
     try {
       if (signal.aborted) throw Error("ABORTED");
       await beforeInputSubmitted?.();
       if (signal.aborted) throw Error("ABORTED");
-      const receipt = await this.rpc.request("turn/start", {
-        threadId,
-        input: [
-          { type: "text", text: prompt, text_elements: [] },
-          ...inputImages.flatMap((image) => [
-            { type: "text", text: image.label, text_elements: [] },
-            ...(image.data
-              ? [
-                  {
-                    type: "image",
-                    url: `data:${image.mimeType};base64,${image.data}`,
-                  },
-                ]
-              : []),
-          ]),
-        ],
-        ...(this.config.model ? { model: this.config.model } : {}),
-        effort: this.config.effort || "high",
-      });
-      active.turnId = receipt.turn.id;
-      active.submitInput();
-      onBackendTurn?.({ turnId: receipt.turn.id });
-      const completed = active.earlyCompletions.get(receipt.turn.id);
-      active.earlyCompletions.clear();
-      if (completed)
-        this.notification({ method: "turn/completed", params: completed });
-      if (signal.aborted) abort();
-      await done;
+      /** @type {any[]} */
+      let input = [
+        {
+          type: "text",
+          text: prompt + (appendPrompt?.() || ""),
+          text_elements: [],
+        },
+        ...inputImages.flatMap((image) => [
+          { type: "text", text: image.label, text_elements: [] },
+          ...(image.data
+            ? [
+                {
+                  type: "image",
+                  url: `data:${image.mimeType};base64,${image.data}`,
+                },
+              ]
+            : []),
+        ]),
+      ];
+      /** @type {((pending: boolean, submitted?: boolean) => void) | undefined} */
+      let setPending;
+      let videoSubmitted = false;
+      for (let step = 0; step <= 2; step++) {
+        active.awaitingReceipt = true;
+        const receipt = await this.rpc.request("turn/start", {
+          threadId,
+          input,
+          ...(this.config.model ? { model: this.config.model } : {}),
+          effort: this.config.effort || "high",
+        });
+        active.turnId = receipt.turn.id;
+        active.awaitingReceipt = false;
+        setPending?.(false, videoSubmitted);
+        active.submitInput();
+        onBackendTurn?.({ turnId: receipt.turn.id });
+        const completed = active.earlyCompletions.get(receipt.turn.id);
+        active.earlyCompletions.clear();
+        if (completed)
+          this.notification({ method: "turn/completed", params: completed });
+        if (signal.aborted) abort();
+        await done;
+        const frames =
+          /** @type {{current: () => boolean, content: any[], setPending: (pending: boolean) => void} | undefined} */ (
+            active.videoFrames
+          );
+        if (!frames) break;
+        active.videoFrames = undefined;
+        if (step === 2) throw Error("VIDEO_TURN_LIMIT");
+        signal.throwIfAborted();
+        const content = frames.current() ? frames.content : [];
+        videoSubmitted = content.length > 0;
+        setPending = frames.setPending;
+        input = [
+          {
+            type: "text",
+            text: content.length
+              ? "这是刚才获准的视频采样画面。看完概览后可按兴趣回看一次，也可直接交流。只描述实际看到的画面。"
+              : "视频来源或权限已变化，本次图片未交付。",
+            text_elements: [],
+          },
+          ...content.map((part) =>
+            part.type === "image"
+              ? {
+                  type: "image",
+                  url: `data:${part.mimeType};base64,${part.data}`,
+                }
+              : { type: "text", text: part.text, text_elements: [] },
+          ),
+        ];
+        // Advance the native request in the same thread without admitting new
+        // chat input or transferring the observation to another bridge turn.
+        done = new Promise((r, j) => {
+          resolve = r;
+          reject = j;
+        });
+        done.catch(() => {});
+        active.resolve = resolve;
+        active.reject = reject;
+        active.turnId = null;
+      }
     } catch (/** @type {any} */ e) {
       if (!signal.aborted && e instanceof BackendTurnFailure && e.recoverable)
         e.sessionReusable = await this.recoveryReady(threadId, e).catch(
           () => false,
         );
-      if (!e.sessionReusable || signal.aborted) saveSession(null);
+      if ((!e.sessionReusable && !sessionWasUnchanged(e)) || signal.aborted)
+        saveSession(null);
       throw e;
     } finally {
       signal.removeEventListener("abort", abort);
@@ -630,7 +772,7 @@ export class CodexBackend {
     let reject = /** @type {any} */ (undefined);
     /** @type {import("./session-contract.mjs").UsageReport | undefined} */
     let usage;
-    const done = new Promise((r, j) => {
+    let done = new Promise((r, j) => {
       resolve = r;
       reject = j;
     });

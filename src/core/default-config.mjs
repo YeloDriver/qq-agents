@@ -1,4 +1,8 @@
 // @ts-check
+import {
+  DESKTOP_DISPLAY_OBSERVATION_DEFAULTS,
+  DESKTOP_PUBLIC_DEFAULTS,
+} from "../home/desktop-home-policy.mjs";
 import { HOME_SOCIAL_DEFAULTS } from "../home/social-policy.mjs";
 // Runtime defaults are source code; examples are generated documentation.
 import { validateConfig } from "./config.mjs";
@@ -30,6 +34,24 @@ export function defaultConfig() {
     port: 3210,
     globalPaused: true,
     homeSocial: { ...HOME_SOCIAL_DEFAULTS },
+    desktopHome: {
+      enabled: false,
+      toolRoles: [],
+      bodyControlRoles: [],
+      activityRoles: [],
+      interactionsEnabled: false,
+      publicPerception: DESKTOP_PUBLIC_DEFAULTS,
+      residentPreferences: {},
+      autonomousObservation: false,
+      observationRoles: [],
+      observationRetentionDays: 7,
+      displayObservation: DESKTOP_DISPLAY_OBSERVATION_DEFAULTS,
+      screenView: { enabled: false },
+      nativeControl: { enabled: false },
+      browserControl: { enabled: false },
+      maxTurns: 6,
+      refreshMinutes: 60,
+    },
     privateLikeGroups: [],
     games: {
       enabled: false,
@@ -92,6 +114,7 @@ export function defaultConfig() {
         name: "角色 A",
         connectionId: "napcat-a",
         backendId: "dsh-desktop",
+        memoryRecall: "auto",
         paused: true,
         subject: { inboxEnabled: false },
         home: {
@@ -121,7 +144,13 @@ export function defaultConfig() {
         // Two agents on two QQ accounts can tell each other's owners when one
         // goes offline; the administrator turns it on per agent.
         behavior: {
+          replyCheckEnabled: false,
           focusedGroupReply: false,
+          focusedGroupMentionReply: false,
+          optionalGroupBacklog: false,
+          compactChatGroups: [],
+          compactChatInstructionGroups: [],
+          relationshipRecallGroups: [],
           maxOpenDraftsPerConversation: DEFAULT_MAX_OPEN_DRAFTS,
           imageInput: {
             enabled: false,
@@ -190,6 +219,7 @@ export function defaultConfig() {
         name: "角色 B",
         connectionId: "napcat-b",
         backendId: "codex-cli",
+        memoryRecall: "auto",
         paused: true,
         subject: { inboxEnabled: false },
         home: {
@@ -217,7 +247,13 @@ export function defaultConfig() {
         },
         maxConsecutiveSends: 3,
         behavior: {
+          replyCheckEnabled: false,
           focusedGroupReply: false,
+          focusedGroupMentionReply: false,
+          optionalGroupBacklog: false,
+          compactChatGroups: [],
+          compactChatInstructionGroups: [],
+          relationshipRecallGroups: [],
           maxOpenDraftsPerConversation: DEFAULT_MAX_OPEN_DRAFTS,
           imageInput: {
             enabled: false,

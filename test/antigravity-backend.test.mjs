@@ -23,7 +23,7 @@ import { buildChildEnv } from "../src/core/child-env.mjs";
 import { config, temp, fixture as runtimeFixture } from "./helpers.mjs";
 import { toolSpecs } from "../src/tools/specs.mjs";
 import { AntigravityMedia } from "../src/backends/antigravity-media.mjs";
-import { mediaLease } from "../src/tools/media-lease.mjs";
+import { mediaLease, mediaSubmitted } from "../src/tools/media-lease.mjs";
 import { colorGrid } from "../scripts/fixtures/antigravity-media.mjs";
 import { registry } from "../src/tools/registry.mjs";
 import { SessionPreparationFailure } from "../src/backends/turn-failure.mjs";
@@ -40,7 +40,7 @@ function setup(
   t,
   mode = "success",
   root = temp(t),
-  { fakeChild = false } = {},
+  { fakeChild = false, cliProtocol } = {},
 ) {
   const cfg = config();
   const backendConfig = validateConfig({
@@ -52,6 +52,7 @@ function setup(
         type: "antigravity",
         model: "fixture-model",
         effort: "",
+        ...(cliProtocol ? { cliProtocol } : {}),
       },
     ],
   }).backends[0];
@@ -249,6 +250,260 @@ function startFakeTurn(fixture, overrides = {}) {
   });
   return { run, inputSubmitted };
 }
+
+test("ACP reply entry forwards original arguments only to permitted reply tools", async (t) => {
+  const fixture = setup(t, "success", temp(t), {
+    fakeChild: true,
+    cliProtocol: "acp",
+  });
+  const { run, inputSubmitted } = startFakeTurn(fixture, {
+    tools: toolSpecs(["qq_send", "board_read"]),
+  });
+  await inputSubmitted;
+  const { child, options } = fixture.launches[0];
+  await child.inputReady;
+  const endpoint = options.env.QQ_AGY_ENDPOINT;
+  const headers = {
+    authorization: `Bearer ${options.env.QQ_AGY_TOKEN}`,
+    "content-type": "application/json",
+  };
+  const call = (name, argumentsJson) =>
+    fetch(`${endpoint}/call`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        name: "qq_reply_call",
+        arguments: { name, argumentsJson },
+      }),
+    });
+  try {
+    const { tools } = await (
+      await fetch(`${endpoint}/catalog`, { headers })
+    ).json();
+    const dispatch = tools.find(({ name }) => name === "qq_reply_call");
+    assert.deepEqual(dispatch.inputSchema.properties.name.enum, ["qq_send"]);
+    assert.equal((await call("qq_draft", "{}")).status, 403);
+    assert.equal((await call("board_read", "{}")).status, 403);
+    const malformed = await (await call("qq_send", "[]")).json();
+    assert.equal(
+      JSON.parse(malformed.content[0].text).code,
+      "INVALID_TOOL_ARGUMENTS",
+    );
+    const args = {
+      requestId: "fixture",
+      segments: [{ type: "text", text: "Synthetic reply" }],
+    };
+    const result = await (await call("qq_send", JSON.stringify(args))).json();
+    assert.deepEqual(JSON.parse(result.content[0].text), { ok: true });
+    assert.deepEqual(fixture.calls, [{ name: "qq_send", args }]);
+  } finally {
+    child.emitFrames(
+      ...successfulFrames("00000000-0000-4000-8000-000000000238"),
+    );
+    child.closeWith(0);
+    await run;
+  }
+});
+
+test("ACP video entry forwards only the current video action through the normal validator", async (t) => {
+  const fixture = setup(t, "success", temp(t), {
+    fakeChild: true,
+    cliProtocol: "acp",
+  });
+  const { run, inputSubmitted } = startFakeTurn(fixture, {
+    tools: toolSpecs(["board_read", "video_read"]),
+    async callTool(name, args) {
+      fixture.calls.push({ name, args });
+      throw Error("VIDEO_SOURCE_DENIED");
+    },
+  });
+  await inputSubmitted;
+  const { child, options } = fixture.launches[0];
+  await child.inputReady;
+  const endpoint = options.env.QQ_AGY_ENDPOINT;
+  const headers = {
+    authorization: `Bearer ${options.env.QQ_AGY_TOKEN}`,
+    "content-type": "application/json",
+  };
+  const call = (name, args) =>
+    fetch(`${endpoint}/call`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ name, arguments: args }),
+    });
+  try {
+    const { tools } = await (
+      await fetch(`${endpoint}/catalog`, { headers })
+    ).json();
+    assert.deepEqual(
+      tools.map(({ name }) => name),
+      ["board_read", "qq_video_call"],
+    );
+    assert.deepEqual(tools[1].inputSchema.properties.name.enum, ["video_read"]);
+    const args = {
+      action: "rewatch",
+      sourceId: "00000000-0000-4000-8000-000000000241",
+      requestId: "00000000-0000-4000-8000-000000000242",
+      startMs: 1000,
+      endMs: 2000,
+    };
+    assert.equal((await call("video_read", args)).status, 403);
+    assert.equal(
+      (await call("qq_video_call", { name: "board_read", argumentsJson: "{}" }))
+        .status,
+      403,
+    );
+    const invalid = await (
+      await call("qq_video_call", { name: "video_read", argumentsJson: "[]" })
+    ).json();
+    assert.equal(
+      JSON.parse(invalid.content[0].text).code,
+      "INVALID_TOOL_ARGUMENTS",
+    );
+    const response = await (
+      await call("qq_video_call", {
+        name: "video_read",
+        argumentsJson: JSON.stringify(args),
+      })
+    ).json();
+    assert.equal(
+      JSON.parse(response.content[0].text).code,
+      "VIDEO_SOURCE_DENIED",
+    );
+    assert.deepEqual(fixture.calls, [{ name: "video_read", args }]);
+  } finally {
+    child.emitFrames(
+      ...successfulFrames("00000000-0000-4000-8000-000000000240"),
+    );
+    child.closeWith(0);
+    await run;
+  }
+});
+
+test("ACP desktop exposes a strict action entry and a single-use current-turn image handoff", async (t) => {
+  const fixture = setup(t, "success", temp(t), {
+    fakeChild: true,
+    cliProtocol: "acp",
+  });
+  const image = { type: "image", mimeType: "image/jpeg", data: "AQID" };
+  let leased = true;
+  let frameSubmitted = 0;
+  const { run, inputSubmitted } = startFakeTurn(fixture, {
+    desktop: true,
+    social: true,
+    conversation: "@desktop",
+    tools: toolSpecs([
+      "desktop_screen_view",
+      "desktop_native_control",
+      "desktop_browser_control",
+      "desktop_room_decide",
+    ]),
+    async callTool(name, args) {
+      fixture.calls.push({ name, args });
+      return name === "desktop_screen_view"
+        ? {
+            [mediaLease]: () => leased,
+            [mediaSubmitted]: () => frameSubmitted++,
+            content: [image],
+          }
+        : { ok: true };
+    },
+  });
+  await inputSubmitted;
+  const { child, options } = fixture.launches[0];
+  await child.inputReady;
+  const endpoint = options.env.QQ_AGY_ENDPOINT;
+  const headers = {
+    authorization: `Bearer ${options.env.QQ_AGY_TOKEN}`,
+    "content-type": "application/json",
+  };
+  const catalog = () =>
+    fetch(`${endpoint}/catalog`, { headers }).then((response) =>
+      response.json(),
+    );
+  const call = (name, args) =>
+    fetch(`${endpoint}/call`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ name, arguments: args }),
+    });
+  try {
+    const { tools } = await catalog();
+    const entry = tools.find(({ name }) => name === "qq_desktop_call");
+    assert.deepEqual(entry?.inputSchema.properties.name.enum, [
+      "desktop_native_control",
+      "desktop_browser_control",
+    ]);
+    assert.equal(
+      tools.some(({ name }) => name === "desktop_native_control"),
+      false,
+    );
+    assert.equal(
+      (await call("qq_desktop_call", { name: "qq_send", argumentsJson: "{}" }))
+        .status,
+      403,
+    );
+    const args = { type: "observe" };
+    const result = await (
+      await call("qq_desktop_call", {
+        name: "desktop_native_control",
+        argumentsJson: JSON.stringify(args),
+      })
+    ).json();
+    assert.equal(JSON.parse(result.content[0].text).ok, true);
+    assert.deepEqual(fixture.calls, [{ name: "desktop_native_control", args }]);
+    const take = () =>
+      fetch(`${endpoint}/desktop-frame`, { method: "POST", headers }).then(
+        (response) => response.json(),
+      );
+    assert.equal(
+      (await fetch(`${endpoint}/desktop-frame`, { method: "POST" })).status,
+      403,
+    );
+    assert.deepEqual(await take(), { image: null });
+    const screenshot = await (await call("desktop_screen_view", {})).json();
+    assert.equal(screenshot.content[0].type, "text");
+    assert.match(screenshot.content[0].text, /继续.*模型请求/);
+    assert.doesNotMatch(JSON.stringify(screenshot), /AQID/);
+    assert.deepEqual((await catalog()).images, []);
+    const early = await (await call("desktop_room_decide", {})).json();
+    assert.match(early.content[0].text, /继续.*模型请求/);
+    assert.deepEqual(
+      fixture.calls.map(({ name }) => name),
+      ["desktop_native_control", "desktop_screen_view"],
+    );
+    const frame = await take();
+    assert.deepEqual(frame.image, image);
+    assert.match(frame.receiptId, /^[a-f0-9]{32}$/);
+    const ack = (receiptId) =>
+      fetch(`${endpoint}/desktop-frame-ack`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ receiptId }),
+      });
+    assert.equal((await ack("wrong")).status, 409);
+    assert.equal(frameSubmitted, 0);
+    assert.equal((await ack(frame.receiptId)).status, 200);
+    assert.equal(frameSubmitted, 1);
+    assert.equal((await ack(frame.receiptId)).status, 409);
+    assert.deepEqual(await take(), { image: null });
+    const completed = await (await call("desktop_room_decide", {})).json();
+    assert.equal(JSON.parse(completed.content[0].text).ok, true);
+    await call("desktop_screen_view", {});
+    const stale = await take();
+    leased = false;
+    assert.equal((await ack(stale.receiptId)).status, 200);
+    assert.equal(frameSubmitted, 1);
+    await call("desktop_screen_view", {});
+    assert.deepEqual(await take(), { image: null });
+  } finally {
+    child.emitFrames(
+      ...successfulFrames("00000000-0000-4000-8000-000000000239"),
+    );
+    child.closeWith(0);
+    await run;
+  }
+});
 
 test("Antigravity registers without changing existing backend defaults", async (t) => {
   const { backend, backendConfig, root } = setup(t);

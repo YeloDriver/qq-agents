@@ -3,19 +3,84 @@ import { execFileSync } from "node:child_process";
 import path from "node:path";
 import crossSpawn from "cross-spawn";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { MAX_VIDEO_DETAIL_FRAMES } from "../video/policy.mjs";
 
 const LIMIT = 128 * 1024 * 1024;
+
+/** @param {string} route @param {{receiptId: string}} [body] */
+async function takeAcpMedia(route, body) {
+  const endpoint = new URL(process.env.QQ_AGY_ENDPOINT || "http://invalid");
+  const token = process.env.QQ_AGY_TOKEN;
+  if (
+    !token ||
+    endpoint.protocol !== "http:" ||
+    endpoint.hostname !== "127.0.0.1" ||
+    endpoint.username ||
+    endpoint.password ||
+    endpoint.search ||
+    endpoint.hash
+  )
+    throw Error("ANTIGRAVITY_PROTOCOL_ERROR");
+  const response = await fetch(new URL(route, endpoint), {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${token}`,
+      ...(body && { "content-type": "application/json" }),
+    },
+    ...(body && { body: JSON.stringify(body) }),
+    redirect: "error",
+    signal: AbortSignal.timeout(5000),
+  });
+  if (!response.ok) throw Error("ANTIGRAVITY_PROTOCOL_ERROR");
+  return response.json();
+}
+
+/** @returns {Promise<{image: {type: "image", mimeType: "image/jpeg", data: string}, receiptId: string} | null>} */
+async function takeAcpDesktopFrame() {
+  const { image, receiptId } = await takeAcpMedia("/desktop-frame");
+  if (image === null) return null;
+  if (
+    image?.type !== "image" ||
+    image.mimeType !== "image/jpeg" ||
+    typeof image.data !== "string" ||
+    image.data.length > 65536 ||
+    typeof receiptId !== "string" ||
+    !/^[a-f0-9]{32}$/.test(receiptId)
+  )
+    throw Error("ANTIGRAVITY_PROTOCOL_ERROR");
+  return { image, receiptId };
+}
+
+async function takeAcpVideoFrames() {
+  const { contents } = await takeAcpMedia("/video-frames");
+  // Metadata, one label per image, and one optional timed-text block.
+  if (
+    !Array.isArray(contents) ||
+    contents.length > 2 * MAX_VIDEO_DETAIL_FRAMES + 2
+  )
+    throw Error("ANTIGRAVITY_PROTOCOL_ERROR");
+  return contents;
+}
+
 /** Translate ACP into the existing supervisor's terminal protocol. The supervisor
  * still owns tool authorization, cancellation, session binding and send settlement.
  * @param {any} options @param {string} prompt
  * @param {(event: any) => void} emit @param {typeof crossSpawn} [launch]
- * @param {import("./session-contract.mjs").InputImage[]} [inputImages] */
+ * @param {import("./session-contract.mjs").InputImage[]} [inputImages]
+ * @param {typeof takeAcpDesktopFrame} [takeDesktopFrame]
+ * @param {typeof takeAcpVideoFrames} [takeVideoFrames]
+ * @param {(receiptId: string) => Promise<void>} [ackDesktopFrame] */
 export async function runAcp(
   options,
   prompt,
   emit,
   launch = crossSpawn,
   inputImages = [],
+  takeDesktopFrame = takeAcpDesktopFrame,
+  takeVideoFrames = takeAcpVideoFrames,
+  ackDesktopFrame = async (receiptId) => {
+    await takeAcpMedia("/desktop-frame-ack", { receiptId });
+  },
 ) {
   // Windows CLI installations expose .cmd shims. Use the argv-aware launcher
   // already used by headless instead of native spawn, which rejects those shims.
@@ -226,10 +291,17 @@ export async function runAcp(
       prompt: [
         {
           type: "text",
-          text: options.session
-            ? "ACP session resumed: bridge tools are now exposed as mcp_qq-agents_<ToolName>. Use those exact native MCP names and their current schemas instead of call_mcp_tool. Authorization is still limited to the current bridge catalogue.\n\n" +
-              prompt
-            : prompt,
+          text:
+            (options.session
+              ? 'ACP session resumed. For qq_send, qq_send_burst, or qq_draft, prefer mcp_qq-agents_qq_reply_call if listed: pass the logical name and argumentsJson containing the serialized original arguments. For another bridge action, use the native MCP tool if it is listed for this turn. If the native name is absent or returns unknown tool before execution, use the available call_mcp_tool with ServerName="qq-agents", ToolName equal to the logical tool name (for example qq_send), and the same Arguments. Reuse the same requestId for the same send. A pending or unknown delivery is not a tool lookup error. Check its receipt before any further send. Tool errors from earlier turns do not determine the current catalogue. Only tools authorized by the current bridge may run.\n\n'
+              : "") +
+            (options.videoFrames
+              ? 'For video_read, use mcp_qq-agents_qq_video_call with name="video_read" and argumentsJson containing the serialized video arguments.\n\n'
+              : "") +
+            (options.desktop
+              ? "For desktop_native_control or desktop_browser_control, use the listed qq_desktop_call with the logical tool name and argumentsJson. If desktop_screen_view says a screenshot is ready, finish that response without a desktop decision so the bridge can supply the image.\n\n"
+              : "") +
+            prompt,
         },
         ...inputImages.flatMap((image) => [
           { type: "text", text: image.label },
@@ -241,6 +313,52 @@ export async function runAcp(
     });
     if (closed || result.stopReason !== "end_turn")
       throw Error("ANTIGRAVITY_PROTOCOL_ERROR");
+    // Retain capacity for one screenshot and up to two video batches.
+    // Either tool can be called during any earlier media continuation.
+    const maxVideoBatches = options.videoFrames ? 2 : 0;
+    const maxBatches = maxVideoBatches + Number(Boolean(options.desktopScreen));
+    let screenDelivered = false;
+    let videoBatches = 0;
+    for (let i = 0; i < maxBatches; i++) {
+      const video =
+        videoBatches < maxVideoBatches ? await takeVideoFrames() : [];
+      // Claim the screen last so no unrelated media request delays its prompt.
+      const frame =
+        options.desktopScreen && !screenDelivered
+          ? await takeDesktopFrame()
+          : null;
+      if (closed) throw Error("ANTIGRAVITY_PROTOCOL_ERROR");
+      if (!frame && !video.length) break;
+      if (frame) screenDelivered = true;
+      if (video.length) videoBatches++;
+      const parts = [
+        ...(frame
+          ? [
+              {
+                type: "text",
+                text: "这是当前桌面回合已授权的截图。请依据画面回应刚才的请求，并提交一次桌面决定。",
+              },
+              frame.image,
+            ]
+          : []),
+        ...(video.length
+          ? [
+              {
+                type: "text",
+                text: "这是刚才已授权读取的视频采样帧。看完概览后可直接交流，或按自己的兴趣选一小段回看一次。只有实际入眼的画面才可作为观察证据。",
+              },
+              ...video,
+            ]
+          : []),
+      ];
+      const result = await request("session/prompt", {
+        sessionId: id,
+        prompt: parts,
+      });
+      if (closed || result.stopReason !== "end_turn")
+        throw Error("ANTIGRAVITY_PROTOCOL_ERROR");
+      if (frame) await ackDesktopFrame(frame.receiptId).catch(() => {});
+    }
     // Only session usage_update describes current occupancy. Prompt-result
     // usage sums inferences and must never substitute for missing telemetry.
     emit({

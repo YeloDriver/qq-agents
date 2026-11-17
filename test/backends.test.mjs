@@ -11,6 +11,8 @@ import { apply as guard } from "../src/backends/dsh-guard.mjs";
 import { toolSpecs } from "../src/tools/index.mjs";
 import { temp, config } from "./helpers.mjs";
 import { MediaStore } from "../src/tools/media.mjs";
+import { mediaLease } from "../src/tools/media-lease.mjs";
+import { videoDelivery } from "../src/video/policy.mjs";
 import { gif } from "./gif-fixture.mjs";
 
 class Rpc extends EventEmitter {
@@ -170,6 +172,81 @@ test("Codex confirms the final tool text only after a successful write for the a
   assert.deepEqual(commits, [{ receipt: "delivered", text }]);
 });
 
+test("Codex gives each video image batch its own native request without resubmitting the chat", async (t) => {
+  const root = temp(t);
+  const rpc = new Rpc();
+  const cfg = config();
+  const backend = new CodexBackend(cfg.backends[0], cfg.agents[0], {
+    root,
+    rpc,
+  });
+  t.after(() => backend.close());
+  let submitted = 0;
+  const pending = [];
+  let current = true;
+  const result = {
+    [mediaLease]: () => current,
+    [videoDelivery]: (value, submitted) => pending.push([value, submitted]),
+    content: [
+      { type: "text", text: "00:10" },
+      { type: "image", mimeType: "image/jpeg", data: "AQID" },
+    ],
+  };
+  const run = backend.run({
+    prompt: "fixture",
+    signal: new AbortController().signal,
+    tools: toolSpecs(["video_read"]),
+    callTool: async () => result,
+    saveSession() {},
+    onInputSubmitted() {
+      submitted++;
+    },
+  });
+  const video = (id) =>
+    backend.request({
+      id,
+      method: "item/tool/call",
+      params: {
+        threadId: "fixture-thread",
+        turnId: "fixture-turn",
+        tool: "video_read",
+        arguments: {},
+      },
+    });
+  const starts = () =>
+    rpc.calls.filter(({ method }) => method === "turn/start");
+  await tick();
+  await video(1);
+  assert.deepEqual(pending, [[true, undefined]]);
+  assert(
+    rpc.responses[0].value.contentItems.every(
+      ({ type }) => type === "inputText",
+    ),
+  );
+  rpc.complete();
+  await tick();
+  assert.equal(starts().length, 2);
+  assert.deepEqual(starts()[1].args.input.at(-1), {
+    type: "image",
+    url: "data:image/jpeg;base64,AQID",
+  });
+  await video(2);
+  current = false;
+  rpc.complete();
+  await tick();
+  assert.equal(starts().length, 3);
+  assert(starts()[2].args.input.every(({ type }) => type === "text"));
+  rpc.complete();
+  await run;
+  assert.equal(submitted, 1);
+  assert.deepEqual(pending, [
+    [true, undefined],
+    [false, true],
+    [true, undefined],
+    [false, false],
+  ]);
+});
+
 test("Codex protocol uses restricted dynamic tools and isolated session state", async (t) => {
   const root = temp(t),
     rpc = new Rpc(),
@@ -310,25 +387,26 @@ function dshFake() {
     sessions: {
       create: async (args) => {
         calls.push({ name: "create", args });
-        return ok({ sessionId: "s" });
+        return ok({ sessionId: args.sessionId || "s" });
       },
       selectModel: async (args) => {
         calls.push({ name: "model", args });
-        return ok({});
+        const { provider, model, reasoningEffort } = args;
+        return ok({ selected: { provider, model, reasoningEffort } });
       },
       prompt: async (args) => {
         calls.push({ name: "prompt", args });
         push({
           payload: {
             type: "session/snapshot",
-            sessionId: "s",
+            sessionId: args.sessionId,
             snapshot: { records: [{ type: "turn/end" }] },
           },
         });
         push({
           payload: {
             type: "session/event",
-            sessionId: "s",
+            sessionId: args.sessionId,
             event: { type: "turn/start", data: { turn: "t" } },
           },
         });
@@ -419,6 +497,263 @@ test("DSH uses required preset, workspace, model selection and ignores historica
   await run;
   assert.equal(completed, true);
 });
+
+test("DSH ordinary effort overrides use the retained session and validate the model receipt", async (t) => {
+  const { client, push } = dshFake();
+  const backend = new DshBackend(
+    {
+      id: "dsh",
+      preset: "qq-unified",
+      provider: "fixture",
+      model: "fixture-model",
+      effort: "high",
+    },
+    config().agents[0],
+    { root: temp(t), client },
+  );
+  t.after(() => backend.close());
+  const session = {
+    id: "s",
+    backend: "dsh",
+    signature: backend.sessionSignature([]),
+  };
+  const params = {
+    conversation: "group:20000",
+    prompt: "context fixture",
+    signal: new AbortController().signal,
+    tools: [],
+    session,
+    saveSession: () =>
+      assert.fail("the retained session should not be replaced"),
+    effort: "low",
+  };
+  const run = backend.run(params);
+  await tick();
+  assert.equal(
+    client.calls.find((call) => call.name === "model").args.reasoningEffort,
+    "low",
+  );
+  assert.ok(client.calls.some((call) => call.name === "prompt"));
+  push({
+    payload: {
+      type: "session/event",
+      sessionId: "s",
+      event: {
+        type: "turn/end",
+        data: { turn: "t", reason: { kind: "completed" } },
+      },
+    },
+  });
+  await run;
+  assert.equal(backend.config.effort, "high");
+
+  client.calls.length = 0;
+  client.sessions.selectModel = async () => ({
+    result: { ok: true, value: { selected: { reasoningEffort: "high" } } },
+  });
+  await assert.rejects(backend.run(params), /BACKEND_MODEL_UNAVAILABLE/);
+  assert.equal(
+    client.calls.some((call) => call.name === "prompt"),
+    false,
+  );
+});
+
+test("DSH pins concurrent functional selections on separate fresh sessions", async (t) => {
+  const { client, push } = dshFake();
+  const original = {
+    id: "dsh",
+    preset: "qq-unified",
+    provider: "default-provider",
+    model: "default-model",
+    effort: "high",
+  };
+  const root = temp(t),
+    role = config().agents[0];
+  const ordinary = new DshBackend(original, role, { root, client });
+  t.after(() => ordinary.close());
+  const backend = new DshBackend(
+    { ...original, functionalAgentOnly: true },
+    role,
+    { root, client },
+  );
+  t.after(() => backend.close());
+  const selection = {
+    provider: "first-provider",
+    model: "first-model",
+    effort: "low",
+  };
+  const secondSelection = {
+    provider: "second-provider",
+    model: "second-model",
+    effort: "medium",
+  };
+  const signal = new AbortController().signal;
+  const signature = backend.sessionSignature([]);
+  assert.notEqual(backend.sessionSignature([], selection), signature);
+  await assert.rejects(
+    ordinary.run({ signal, tools: [], modelSelection: selection }),
+    /FUNCTIONAL_AGENT_BACKEND_UNSUPPORTED/,
+  );
+  await assert.rejects(
+    backend.run({ signal, tools: [] }),
+    /FUNCTIONAL_AGENT_BACKEND_UNSUPPORTED/,
+  );
+  await assert.rejects(
+    backend.run({
+      signal,
+      tools: [],
+      modelSelection: selection,
+      session: { id: "chat", backend: "dsh", signature },
+    }),
+    /SESSION_REQUIRES_HANDOFF/,
+  );
+  assert.equal(client.calls.length, 0);
+  const stopped = [];
+  client.stopSessionWork = async (id) => stopped.push(id);
+  const run = (modelSelection) =>
+    backend.run({
+      signal,
+      tools: [],
+      prompt: "child",
+      modelSelection,
+      saveSession: () => assert.fail("a child session must stay ephemeral"),
+    });
+  const first = run(selection);
+  selection.model = "changed-after-start";
+  const second = run(secondSelection);
+  await tick();
+  const selected = client.calls
+    .filter((c) => c.name === "model")
+    .map((c) => c.args);
+  assert.deepEqual(
+    selected.map(({ provider, model, reasoningEffort }) => ({
+      provider,
+      model,
+      reasoningEffort,
+    })),
+    [
+      {
+        provider: "first-provider",
+        model: "first-model",
+        reasoningEffort: "low",
+      },
+      {
+        provider: "second-provider",
+        model: "second-model",
+        reasoningEffort: "medium",
+      },
+    ],
+  );
+  const ids = selected.map(({ sessionId }) => sessionId);
+  assert.equal(new Set(ids).size, 2);
+  assert(ids.every((id) => id.startsWith("session-")));
+  for (const sessionId of ids)
+    push({
+      payload: {
+        type: "session/event",
+        sessionId,
+        event: {
+          type: "turn/end",
+          data: { turn: "t", reason: { kind: "completed" } },
+        },
+      },
+    });
+  await Promise.all([first, second]);
+  assert.deepEqual(stopped.sort(), ids.sort());
+  assert.equal(backend.sessionSignature([]), signature);
+  assert.equal(backend.config.model, "default-model");
+});
+
+for (const receiptLost of [false, true])
+  test(`DSH abort waits for child cleanup with a ${receiptLost ? "lost" : "confirmed"} receipt`, async (t) => {
+    const { client, push } = dshFake();
+    const backend = new DshBackend(
+      { id: "dsh", preset: "qq-unified", functionalAgentOnly: true },
+      config().agents[0],
+      { root: temp(t), client },
+    );
+    t.after(() => backend.close());
+    const sent = Promise.withResolvers();
+    const submission = Promise.withResolvers();
+    const stopped = Promise.withResolvers();
+    let sessionId;
+    const refresh = Promise.withResolvers();
+    let follows = 0;
+    client.events.follow = (id) => {
+      if (++follows === 1) {
+        sessionId = id;
+        push({
+          payload: {
+            type: "session/snapshot",
+            sessionId,
+            snapshot: { records: [] },
+          },
+        });
+      } else refresh.resolve();
+    };
+    const cleanup = Promise.withResolvers();
+    client.sessions.prompt = () => {
+      sent.resolve();
+      return submission.promise;
+    };
+    let stopCalls = 0;
+    client.stopSessionWork = (id) => {
+      assert.equal(id, sessionId);
+      stopCalls++;
+      stopped.resolve();
+      return cleanup.promise;
+    };
+    const controller = new AbortController();
+    let settled = false;
+    const rejected = assert
+      .rejects(
+        backend.run({
+          signal: controller.signal,
+          tools: [],
+          prompt: "child",
+          modelSelection: {
+            provider: "fixture",
+            model: "child",
+            effort: "low",
+          },
+          saveSession: () => assert.fail("a child session must stay ephemeral"),
+        }),
+        receiptLost ? /FUNCTIONAL_AGENT_BACKEND_UNAVAILABLE/ : /ABORTED/,
+      )
+      .then(() => (settled = true));
+    await sent.promise;
+    controller.abort();
+    await tick();
+    assert.equal(settled, false);
+    assert.equal(stopCalls, 0);
+    assert.equal(
+      client.calls.some((c) => c.name === "session.cancel"),
+      false,
+    );
+    if (receiptLost) submission.reject(Error("fixture lost receipt"));
+    else
+      submission.resolve({ result: { ok: true, value: { accepted: true } } });
+    await stopped.promise;
+    assert.equal(settled, false);
+    cleanup.resolve();
+    await refresh.promise;
+    assert.equal(settled, false);
+    push({
+      payload: {
+        type: "session/snapshot",
+        sessionId,
+        snapshot: {
+          records: [],
+          projections: {
+            values: { inbox: { "next-turn": [], "next-step": [] } },
+          },
+        },
+      },
+    });
+    await rejected;
+    assert.equal(stopCalls, 1);
+    assert.equal(backend.functionalSessionUnverified, receiptLost);
+  });
 
 test("DSH resumes measured capacity from a fresh subscription snapshot", async (t) => {
   const { client, push } = dshFake();

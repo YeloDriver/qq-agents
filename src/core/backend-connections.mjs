@@ -3,7 +3,12 @@ import { backendCapabilities } from "../backends/capabilities.mjs";
 import { backendRequestConfig } from "../backends/session-contract.mjs";
 import { waitForDrain } from "../updates/drain.mjs";
 import {
+  memoryModelSelection,
+  roleBackendConfig,
+} from "./functional-agents.mjs";
+import {
   discoverDshInstances,
+  localDshUrl,
   selectDshInstance,
 } from "../backends/dsh-discovery.mjs";
 
@@ -54,6 +59,17 @@ function failureState(code) {
       ? "selection-required"
       : "disconnected";
 }
+const FUNCTIONAL_SLOTS_PER_ROLE = 2;
+const FUNCTIONAL_SLOTS_PER_PORT = 3;
+
+function fixedDshPort(config) {
+  if (!config?.baseUrl || config.recovery?.dshInstance) return null;
+  try {
+    return new URL(localDshUrl(config.baseUrl)).port || null;
+  } catch {
+    return null;
+  }
+}
 export class BackendConnections {
   constructor(runtime, { discover = discoverDshInstances } = {}) {
     this.runtime = runtime;
@@ -62,6 +78,8 @@ export class BackendConnections {
     this.operations = new Map();
     this.blocked = new Set();
     this.drainingContexts = new Set();
+    this.functionalBackendLeases = new Set();
+    this.functionalBackendQuarantinedPorts = new Set();
   }
   config(id) {
     const b = this.runtime.config.backends.find((x) => x.id === id);
@@ -98,6 +116,15 @@ export class BackendConnections {
   list() {
     return this.runtime.config.backends.map((b) => this.snapshot(b.id));
   }
+  reservedEndpoint(url) {
+    const port = fixedDshPort({ baseUrl: url });
+    return Boolean(
+      port &&
+      this.runtime.config.backends.some(
+        (item) => item.functionalAgentOnly && fixedDshPort(item) === port,
+      ),
+    );
+  }
   adapter(a) {
     if (this.runtime.closed) throw Error("BACKEND_RECOVERY_FAILED");
     if (this.runtime.reconfiguringAgents.has(a.id))
@@ -105,14 +132,9 @@ export class BackendConnections {
     let b = this.runtime.backends.get(a.id);
     if (!b) {
       const config = this.config(a.backendId);
-      b = this.runtime.backendFactory(
-        {
-          ...config,
-          model: a.model || config.model,
-          effort: a.effort || config.effort,
-        },
-        a,
-      );
+      b = this.runtime.backendFactory(roleBackendConfig(a, config), a);
+      if (config.type === "dsh")
+        b.reservedEndpoint = (url) => this.reservedEndpoint(url);
       this.runtime.backends.set(a.id, b);
       b.onDisconnect = (error) => {
         if (
@@ -135,13 +157,106 @@ export class BackendConnections {
       const config = this.config(a.backendId);
       b.config = {
         ...b.config,
-        ...backendRequestConfig({
-          ...config,
-          effort: a.effort || config.effort,
-        }),
+        ...backendRequestConfig(roleBackendConfig(a, config)),
       };
     }
     return b;
+  }
+  acquireFunctionalBackend(role, definition) {
+    const r = this.runtime,
+      parentBackendId = role.backendId,
+      backendId = definition.backendId,
+      config = r.config.backends.find((item) => item.id === backendId);
+    if (!config) throw Error("FUNCTIONAL_AGENT_BACKEND_UNAVAILABLE");
+    if (
+      config.type !== "dsh" ||
+      config.preset !== "qq-unified" ||
+      config.functionalAgentOnly !== true ||
+      r.config.agents.some((agent) => agent.backendId === backendId)
+    )
+      throw Error("FUNCTIONAL_AGENT_BACKEND_UNSUPPORTED");
+    if (
+      r.closed ||
+      (r.configChanging && !r.configChangesGroupAdmissionOnly) ||
+      this.blocked.has(role.id) ||
+      this.operations.has(parentBackendId) ||
+      this.operations.has(backendId)
+    )
+      throw Error("FUNCTIONAL_AGENT_BACKEND_UNAVAILABLE");
+    const state = this.states.get(backendId);
+    if (
+      state &&
+      !["ready", "unchecked"].includes(state.state) &&
+      state.error !== "BACKEND_NO_AGENTS"
+    )
+      throw Error("FUNCTIONAL_AGENT_BACKEND_UNAVAILABLE");
+    if (
+      [...this.functionalBackendLeases].filter(
+        (lease) => lease.roleId === role.id,
+      ).length >= FUNCTIONAL_SLOTS_PER_ROLE
+    )
+      throw Error("FUNCTIONAL_AGENT_BUSY");
+
+    // A dedicated profile keeps its model defaults separate. Ordinary dynamic
+    // discovery also excludes its port, including during reconnect.
+    const port = fixedDshPort(config);
+    if (
+      !port ||
+      this.functionalBackendQuarantinedPorts.has(port) ||
+      r.config.backends.some(
+        (item) => !item.functionalAgentOnly && fixedDshPort(item) === port,
+      ) ||
+      [...r.backends.values()].some(
+        (backend) => fixedDshPort({ baseUrl: backend.endpoint }) === port,
+      )
+    )
+      throw Error("FUNCTIONAL_AGENT_BACKEND_UNAVAILABLE");
+    if (
+      [...this.functionalBackendLeases].filter((lease) => lease.port === port)
+        .length >= FUNCTIONAL_SLOTS_PER_PORT
+    )
+      throw Error("FUNCTIONAL_AGENT_BUSY");
+    const modelSelection = memoryModelSelection(definition, config);
+    if (!modelSelection.model || !modelSelection.provider)
+      throw Error("FUNCTIONAL_AGENT_BACKEND_UNAVAILABLE");
+    let backend;
+    try {
+      backend = r.backendFactory(
+        { ...config, toolServers: [] },
+        { ...role, backendId },
+      );
+    } catch (cause) {
+      throw Error("FUNCTIONAL_AGENT_BACKEND_UNAVAILABLE", { cause });
+    }
+    const { promise: done, resolve } = Promise.withResolvers();
+    const lease = { roleId: role.id, backendId, parentBackendId, port, done };
+    this.functionalBackendLeases.add(lease);
+    let closing;
+    return {
+      backend,
+      modelSelection,
+      // The caller holds this lease until the native invocation settles. An
+      // dedicated adapter never replaces or closes the role's ordinary adapter.
+      release: () =>
+        (closing ??= Promise.resolve()
+          .then(() => {
+            if (backend.functionalSessionUnverified)
+              this.functionalBackendQuarantinedPorts.add(port);
+            return backend.close?.();
+          })
+          .catch((cause) => {
+            throw Error("FUNCTIONAL_AGENT_BACKEND_UNAVAILABLE", { cause });
+          })
+          .finally(() => {
+            this.functionalBackendLeases.delete(lease);
+            resolve();
+          })),
+    };
+  }
+  functionalBackendWork(id) {
+    return [...this.functionalBackendLeases.values()]
+      .filter((lease) => lease.backendId === id || lease.parentBackendId === id)
+      .map((lease) => lease.done);
   }
   failed(id, error) {
     const s = this.state(id),
@@ -229,19 +344,29 @@ export class BackendConnections {
       let selected;
       try {
         if (!agents.length) throw Error("BACKEND_NO_AGENTS");
-        if (config.type === "dsh")
+        if (config.type === "dsh") {
+          const candidates = await this.discover({
+            configuredUrl: config.baseUrl,
+          });
+          if (
+            candidates.some(
+              ({ id, url }) => id === candidateId && this.reservedEndpoint(url),
+            )
+          )
+            throw Error("DSH_SELECTION_REQUIRED");
           selected = selectDshInstance(
             config,
-            await this.discover({ configuredUrl: config.baseUrl }),
+            candidates.filter(({ url }) => !this.reservedEndpoint(url)),
             candidateId,
             { automatic },
           );
-        else if (candidateId) throw Error("BACKEND_RECOVERY_FAILED");
+        } else if (candidateId) throw Error("BACKEND_RECOVERY_FAILED");
         if (
           automatic &&
           (r.config.globalPaused ||
             r.closed ||
             agents.every((a) => r.agent(a.id).paused) ||
+            this.functionalBackendWork(id).length > 0 ||
             [...r.capabilities.values()].some((ctx) =>
               agents.some((a) => a.id === ctx.agentId),
             ))
@@ -256,9 +381,10 @@ export class BackendConnections {
           ...new Set([...r.capabilities.values(), ...r.running.values()]),
         ].filter((ctx) => agents.some((a) => a.id === ctx.agentId));
         for (const ctx of contexts) this.drainingContexts.add(ctx);
-        const pending = new Set(
-          contexts.filter((ctx) => ctx.done).map((ctx) => ctx.done),
-        );
+        const pending = new Set([
+          ...contexts.filter((ctx) => ctx.done).map((ctx) => ctx.done),
+          ...this.functionalBackendWork(id),
+        ]);
         for (const promise of pending) {
           const finished = () => pending.delete(promise);
           promise.then(finished, finished);
@@ -334,7 +460,12 @@ export class BackendConnections {
     if (args.action === "discover") {
       if (config.type !== "dsh") throw Error("DSH_BACKEND_REQUIRED");
       return {
-        candidates: await this.discover({ configuredUrl: config.baseUrl }),
+        candidates: (
+          await this.discover({ configuredUrl: config.baseUrl })
+        ).filter(
+          ({ url }) =>
+            config.functionalAgentOnly || !this.reservedEndpoint(url),
+        ),
       };
     }
     if (args.action === "settings") {
@@ -385,6 +516,7 @@ export class BackendConnections {
       } else if (now >= (s.nextRetryAt || 0)) {
         // A live turn is never interrupted by the automatic health monitor.
         if (
+          this.functionalBackendWork(config.id).length > 0 ||
           [...r.capabilities.values()].some((ctx) =>
             this.agents(config.id).some((a) => a.id === ctx.agentId),
           )
@@ -400,8 +532,9 @@ export class BackendConnections {
     }
   }
   async drain() {
-    await Promise.allSettled(
-      [...this.operations.values()].map((x) => x.promise),
-    );
+    await Promise.allSettled([
+      ...[...this.operations.values()].map((x) => x.promise),
+      ...[...this.functionalBackendLeases.values()].map((x) => x.done),
+    ]);
   }
 }

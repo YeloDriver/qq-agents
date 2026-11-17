@@ -2,7 +2,16 @@ import { startTypingIndicator } from "./typing-indicator.mjs";
 import { prepareMessageImages } from "./message-images.mjs";
 import { randomUUID } from "node:crypto";
 import { SUBJECT } from "./lifecycle.mjs";
+import { prepareRecallOpening } from "./memory-recall.mjs";
+import {
+  conversationExchange,
+  resolveFunctionalContract,
+} from "./functional-contracts.mjs";
 import { toolSpecs } from "../tools/specs.mjs";
+import {
+  createSubjectChecklist,
+  subjectChecklistItems,
+} from "./subject-checklist.mjs";
 import {
   runWithRecovery,
   failureSummary,
@@ -12,7 +21,6 @@ import { isConnectionFailure } from "./backend-connections.mjs";
 import {
   saveSession,
   recordBackendTurn,
-  recordInputSubmission,
   recordBackendTiming,
   recordBackendDiagnostic,
   retireSession,
@@ -46,18 +54,25 @@ export class TurnRunner {
         ? this.runtime.subjectExecution.acquire(agentId, {})
         : () => {};
     if (!release) return { status: "queued" };
+    const qq = this.runtime.desktopVisits?.claimQq(agentId, conversation);
+    let completed = false;
     try {
+      if (qq?.drained) await qq.drained;
       const result = await this.runOrdinaryTurn(agentId, conversation, {
         reasons,
         timingId,
       });
+      completed = result?.status === "completed-no-send";
       if (!result) this.runtime.messageTiming?.finish(timingId, "skipped");
       return result;
     } catch (error) {
       this.runtime.messageTiming?.finish(timingId, "failed");
       throw error;
     } finally {
+      qq?.release();
       release();
+      if (conversation === SUBJECT)
+        this.runtime.desktopVisits?.finishSubject(agentId, completed);
     }
   }
   async runOrdinaryTurn(
@@ -77,6 +92,28 @@ export class TurnRunner {
     const runKey = agentId + "|" + conversation;
     if (runtime.running.has(runKey)) return;
     if (runtime.games.busy(a.backendId)) throw Error("GAME_BACKEND_BUSY");
+    const reminder = reasons.find((reason) => reason.subjectReminderId);
+    if (conversation === SUBJECT && reminder) {
+      const briefing = runtime.subject.beginReminder(
+        a,
+        reminder.subjectReminderId,
+      );
+      if (!briefing) return;
+      reasons = [{ ...reminder, ...briefing }];
+    }
+    const opportunity = reasons.find(
+      (reason) => reason.reason === "subject-opportunity",
+    );
+    if (conversation === SUBJECT && opportunity) {
+      const wake = runtime.subject.beginOpportunity(a);
+      if (!wake) return;
+      if (wake.nextCheckNote)
+        reasons = reasons.map((reason) =>
+          reason === opportunity
+            ? { ...reason, nextCheckNote: wake.nextCheckNote }
+            : reason,
+        );
+    }
     const mem = runtime.memory.bind(agentId);
     runtime.protectedWork.prepareDaily(agentId, conversation);
     const freshSubject = runtime.contexts.startFreshSubject(
@@ -86,6 +123,8 @@ export class TurnRunner {
     const ctx = runtime.makeContext(agentId, conversation),
       { controller } = ctx;
     ctx.freshSubject = freshSubject;
+    if (conversation === SUBJECT)
+      ctx.subjectChecklist = createSubjectChecklist(reasons);
     ctx.messageTimingId = timingId;
     let resolveDone;
     ctx.done = new Promise((resolve) => {
@@ -145,26 +184,25 @@ export class TurnRunner {
           )
         : { images: [], beforeSubmit() {}, submitted() {} };
       runtime.assertActive(ctx);
+      if (ctx.recallOpening) await prepareRecallOpening(runtime, ctx);
+      runtime.assertActive(ctx);
       ctx.requiresInputSubmission = true;
-      await this.runBackend(ctx, backend, {
-        inputImages: imageInput.images,
-        beforeInputSubmitted: imageInput.beforeSubmit,
+      const createExchange =
+        resolveFunctionalContract(ctx.functionalAgent)?.createExchange ??
+        conversationExchange;
+      const params = {
+        ...createExchange(runtime, ctx, {
+          prepared,
+          imageInput,
+          tools,
+          memory: mem,
+        }),
         agent: a,
         conversation,
-        prompt: prepared.prompt,
-        instructions: prepared.instructions,
         contextCapacityTokens: a.contextPolicy.capacityTokens,
         onUsage: (usage) =>
           !runtime.stopped && runtime.contexts.usage(ctx, usage),
         signal: controller.signal,
-        tools,
-        callTool: (name, args) =>
-          runtime.callTool(ctx, name, args, { deferInput: true }),
-        finalizeToolOutput: (original, options) =>
-          runtime.finalizeToolOutput(ctx, original, options),
-        commitToolOutput: (receipt, text) =>
-          runtime.commitToolOutput(ctx, receipt, text),
-        session: prepared.session,
         saveSession: (session) =>
           !runtime.stopped &&
           saveSession(mem, conversation, session, {
@@ -183,16 +221,6 @@ export class TurnRunner {
           }),
         onBackendTurn: (reference) =>
           !runtime.stopped && recordBackendTurn(mem, ctx.turnId, reference),
-        onInputSubmitted: () => {
-          if (!runtime.stopped && !controller.signal.aborted) {
-            runtime.contexts.commitOpening(ctx);
-            ctx.subjectInboxInputSubmitted = true;
-            ctx.backendInputEpoch = ctx.inputEpoch;
-            runtime.messageTiming?.mark(timingId, "backendInputSubmitted");
-            imageInput.submitted();
-            recordInputSubmission(mem, ctx.turnId);
-          }
-        },
         onTiming: (timing) =>
           !runtime.stopped && recordBackendTiming(mem, ctx.turnId, timing),
         onDiagnostic: (event, attempt) =>
@@ -209,7 +237,17 @@ export class TurnRunner {
             runtime.faults.set(agentId, "GENERATED_IMAGE_REGISTRATION_FAILED");
           }
         },
-      });
+      };
+      const result = await this.runBackend(ctx, backend, params);
+      if (result?.streamReattached && ctx.pendingDeliveries) {
+        // The native terminal and an already accepted HTTP tool request can
+        // settle independently. Keep this turn alive for its existing receipt.
+        await runtime.delivery.conversations
+          .get(a.connectionId + "|" + conversation)
+          ?.catch(() => {});
+      }
+      if (ctx.subjectChecklist && !controller.signal.aborted)
+        await this.runSubjectChecklist(ctx, mem, backend, params);
       outcome = controller.signal.aborted
         ? "cancelled"
         : ctx.confirmedSends
@@ -226,6 +264,8 @@ export class TurnRunner {
           conversation,
         });
       const failure = failureSummary(e);
+      ctx.backendTurnUnverified =
+        failure?.backend === "dsh" && failure.category === "event-stream";
       const classifiedFault =
         failure && failure.code !== "TURN_FAILED"
           ? (
@@ -250,6 +290,7 @@ export class TurnRunner {
         );
     } finally {
       runtime.capabilities.delete(ctx.token);
+      await ctx.videoSource?.dispose?.().catch(() => {});
       try {
         try {
           runtime.subject.finish(ctx, outcome);
@@ -315,7 +356,13 @@ export class TurnRunner {
   // per cooldown, through the same outbox and limits as scheduled text.
   async failureNotice(ctx, reasons) {
     const runtime = this.runtime;
-    if (runtime.closed || ctx.deliveryAttempted) return;
+    if (
+      runtime.closed ||
+      ctx.deliveryAttempted ||
+      ctx.pendingDeliveries ||
+      ctx.backendTurnUnverified
+    )
+      return;
     if (!reasons.some((r) => r.addressed || ADDRESSED.has(r.reason))) return;
     const a = runtime.config.agents.find((x) => x.id === ctx.agentId),
       notice = a?.behavior.failureNotice;
@@ -340,7 +387,58 @@ export class TurnRunner {
       });
     }
   }
-  async runBackend(ctx, backend, params) {
+  async runSubjectChecklist(ctx, memory, backend, params) {
+    const runtime = this.runtime;
+    const session = memory.state(ctx.conversation).session;
+    if (
+      !session ||
+      session.dshStreamUnverified ||
+      !ctx.subjectInboxInputSubmitted ||
+      ctx.subjectChecklist.pendingTools
+    )
+      return;
+    try {
+      runtime.assertActive(ctx);
+      const items = subjectChecklistItems(runtime, ctx);
+      if (!items.length) return;
+      const prompt = [
+        "收尾检查单（本回合只提示一次）。只处理有实质变化的事项；可以全部跳过并直接结束。沿用本轮剩余工具额度。",
+        ...items.map((item) => "- " + item),
+        ...(backend.config?.type === "dsh"
+          ? [
+              `本回合工具凭据 context=${ctx.token}，仅用于 bridge_tools / bridge_call 外层参数。`,
+            ]
+          : []),
+      ].join("\n");
+      runtime.contexts.estimate(ctx, prompt);
+      await this.runBackend(
+        ctx,
+        backend,
+        {
+          ...params,
+          session,
+          prompt,
+          inputImages: [],
+          appendPrompt: undefined,
+          beforeInputSubmitted: undefined,
+          onInputSubmitted: undefined,
+        },
+        { checklist: true },
+      );
+    } catch (error) {
+      // A failed optional check must not replay the completed opening.
+      if (!ctx.controller.signal.aborted)
+        runtime.diagnostics.report(
+          Error("SUBJECT_CHECKLIST_FAILED", { cause: error }),
+          {
+            component: "runtime",
+            agentId: ctx.agentId,
+            conversation: ctx.conversation,
+          },
+        );
+    }
+  }
+  async runBackend(ctx, backend, params, { checklist = false } = {}) {
     const runtime = this.runtime;
     const mem = runtime.memory.bind(ctx.agentId);
     const backendId = runtime.agent(ctx.agentId).backendId;
@@ -348,6 +446,7 @@ export class TurnRunner {
     const stopTyping = startTypingIndicator(runtime, ctx);
     try {
       const result = await runWithRecovery(backend, params, {
+        retry: !checklist,
         // A late native reference is useful as history but never owns the turn.
         onLateSession: (session) => {
           if (runtime.stopped) return;
@@ -387,6 +486,7 @@ export class TurnRunner {
           // session id alone cannot establish what its new context retained.
           runtime.contexts.resetInputEvidence(ctx);
           delete ctx.stagedOpening;
+          delete ctx.openingRecallSent;
           ctx.recoveryDeliveryBlocked =
             ctx.deliveryAttempted === true || ctx.pendingDeliveries > 0;
           error.deliveryBlocked = ctx.recoveryDeliveryBlocked;
@@ -405,6 +505,7 @@ export class TurnRunner {
       });
       return result;
     } catch (error) {
+      if (checklist) throw error;
       // A continuation can fail before its own input, after the original
       // prompt was already submitted. Its display markers must stay committed.
       ctx.inputNotSubmitted = sessionWasUnchanged(error) && !recoveryStarted;

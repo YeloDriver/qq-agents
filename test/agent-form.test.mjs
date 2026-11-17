@@ -87,7 +87,8 @@ test("the add-role form uses server capability defaults and preserves them on sa
   const run = editor(await sampleConfig());
   run("agentForm.bind = () => {}; openEditor('agents');");
   const row = run("editing.row");
-  assert.deepEqual(Array.from(row.tools), TOOL_NAMES);
+  assert.deepEqual(Array.from(row.tools), defaultAgentCapabilities().tools);
+  assert(!row.tools.includes("video_read"));
   const html = run(
     "agentForm.build(editing.row, input('id', '稳定 ID', '', 'required'))",
   );
@@ -671,4 +672,29 @@ test("social participation remains default off and round trips independently of 
       .social.enabled,
     false,
   );
+});
+
+test("DSH effort controls round trip without replacing existing agent definitions", async () => {
+  const cfg = await sampleConfig(),
+    row = cfg.agents[0];
+  row.model = "fixture-model";
+  row.functionalAgents = {
+    qq: { kind: "qq-dialogue", instructions: "对话职责", effort: "low" },
+    subject: { kind: "subject", effort: "high" },
+  };
+  const run = editor(cfg);
+  const build = run("agentForm.build.bind(agentForm)");
+  const parse = run("agentForm.parse.bind(agentForm)");
+  const html = build(row, "");
+  const edited = parse(
+    formOf(html, { qqEffort: "", subjectEffort: "low" }),
+    row,
+  ).row;
+  assert.equal(edited.functionalAgents.qq.instructions, "对话职责");
+  assert.equal(edited.functionalAgents.qq.effort, undefined);
+  assert.equal(edited.functionalAgents.subject.effort, "low");
+  row.functionalAgents.subject = { kind: "subject" };
+  const inherited = parse(formOf(build(row, "")), row).row;
+  assert.equal(inherited.functionalAgents.subject.kind, "subject");
+  assert.equal(inherited.functionalAgents.subject.effort, undefined);
 });

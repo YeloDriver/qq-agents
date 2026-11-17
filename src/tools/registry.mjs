@@ -3,9 +3,22 @@ import { groupReadDefinitions, groupReadTool } from "./group-read.mjs";
 import { profileDefinitions, profileTool } from "./profile.mjs";
 import { qzoneDefinitions, qzoneTool } from "./qzone.mjs";
 import { gameDefinitions, gameTool } from "../games/framework/tools.mjs";
+import { isDesktopActivity } from "../home/desktop-decision.mjs";
+import { videoDefinitions, videoTool } from "../video/tools.mjs";
 import { definitions } from "./definitions.mjs";
-import { TOOL_NAMES } from "./names.mjs";
+import {
+  DESKTOP_ACTIVITY_DECISION,
+  DESKTOP_DECISION,
+  DESKTOP_HISTORY,
+  DESKTOP_SCREEN_VIEW,
+  DESKTOP_NATIVE_CONTROL,
+  DESKTOP_BROWSER_CONTROL,
+  DESKTOP_BODY_CONTROL,
+  FUNCTIONAL_AGENT_RESULT,
+  TOOL_NAMES,
+} from "./names.mjs";
 import { coreHandlers } from "./core-handlers.mjs";
+import { recallFromChat } from "../core/memory-recall.mjs";
 import { draftDefinitions, draftTool } from "./qq-drafts.mjs";
 import { appDefinitions, appTool } from "../apps/tools.mjs";
 import { githubDefinitions, githubTool } from "../github/tools.mjs";
@@ -21,11 +34,37 @@ import { boardDefinitions, boardTool } from "./board.mjs";
 // Discovery and dispatch use this same registry. Fail at load time on drift.
 const handlers = {
   ...coreHandlers,
+  [DESKTOP_HISTORY]: (runtime, ctx, args) =>
+    runtime.desktopVisits.history(ctx, args),
+  [DESKTOP_BODY_CONTROL]: (runtime, ctx, args) =>
+    runtime.desktopVisits.body.run(ctx, args),
+  [DESKTOP_BROWSER_CONTROL]: (runtime, ctx, args) =>
+    runtime.desktopVisits.browser.run(ctx, args),
+  [DESKTOP_NATIVE_CONTROL]: (runtime, ctx, args) =>
+    runtime.desktopVisits.native.run(ctx, args),
+  [DESKTOP_SCREEN_VIEW]: (runtime, ctx) =>
+    runtime.desktopVisits.screen.view(ctx),
+  memory_recall: recallFromChat,
+  [DESKTOP_ACTIVITY_DECISION]: (_runtime, ctx, args) => {
+    if (ctx.runtimeKind !== "desktop" || !isDesktopActivity(ctx.conversation))
+      throw Error("TOOL_DISABLED");
+    return ctx.desktopDecision(args);
+  },
+  [DESKTOP_DECISION]: (_runtime, ctx, args) => {
+    if (ctx.runtimeKind !== "desktop") throw Error("TOOL_DISABLED");
+    return ctx.desktopDecision(args);
+  },
+  [FUNCTIONAL_AGENT_RESULT]: (runtime, ctx, args) => {
+    runtime.validateFunctionalEvidence(ctx, args.evidenceIds);
+    if (args.contribution) runtime.assertSafeOutput(ctx, args.contribution);
+    return runtime.functionalDelegation.submit(ctx, args);
+  },
   protected_work_submit: (runtime, ctx, args) =>
     runtime.protectedWork.submit(ctx, args),
 };
 for (const [group, dispatch] of [
   [appDefinitions, appTool],
+  [videoDefinitions, videoTool],
   [gameDefinitions, gameTool],
   [reactionDefinitions, reactionTool],
   [groupReadDefinitions, groupReadTool],
@@ -46,10 +85,16 @@ for (const [group, dispatch] of [
     if (Object.hasOwn(handlers, name)) throw Error("DUPLICATE_TOOL_HANDLER");
     handlers[name] = (runtime, ctx, args) => dispatch(runtime, ctx, name, args);
   }
+const registeredNames = [
+  ...TOOL_NAMES,
+  FUNCTIONAL_AGENT_RESULT,
+  DESKTOP_ACTIVITY_DECISION,
+  DESKTOP_DECISION,
+];
 if (
-  new Set(TOOL_NAMES).size !== TOOL_NAMES.length ||
-  TOOL_NAMES.length !== Object.keys(definitions).length ||
-  TOOL_NAMES.some((name) => !Object.hasOwn(definitions, name)) ||
+  new Set(registeredNames).size !== registeredNames.length ||
+  registeredNames.length !== Object.keys(definitions).length ||
+  registeredNames.some((name) => !Object.hasOwn(definitions, name)) ||
   Object.keys(handlers).length !== Object.keys(definitions).length ||
   Object.keys(definitions).some((name) => typeof handlers[name] !== "function")
 )

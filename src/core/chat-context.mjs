@@ -17,6 +17,11 @@ export function deliveryPage(
       `SELECT request_id AS requestId,status,message_id AS messageId,created_at AS createdAt FROM deliveries WHERE ${where} ORDER BY created_at,request_id LIMIT ? OFFSET ?`,
     )
     .all(memory.agentId, conversation, limit, offset);
+  const latest = memory.db
+    .prepare(
+      "SELECT request_id AS requestId,status,message_id AS messageId,created_at AS createdAt FROM deliveries WHERE agent_id=? AND conversation=? ORDER BY updated_at DESC,rowid DESC LIMIT 1",
+    )
+    .get(memory.agentId, conversation);
   const nextOffset =
     offset + items.length < total ? offset + items.length : null;
   return {
@@ -24,6 +29,7 @@ export function deliveryPage(
     total,
     offset,
     nextOffset,
+    ...(latest ? { latest } : {}),
     ...(nextOffset !== null
       ? {
           continuation: {
@@ -35,11 +41,26 @@ export function deliveryPage(
         }
       : {}),
     notice:
-      "只读投递账本，不会发送或更改状态；pending/unknown 不得换编号重发，需核对回传或由管理员在管理台确认。",
+      "查询工具可向网关核对当前群的未决投递。verifyRequestId 可指定实际投递编号；结果未知的原请求禁止换编号重发。未知超过 60 秒后可回复之后的新来信，原草稿和相同内容仍受保护。",
   };
 }
 
-export function chatHistory(history) {
+export function compactOpeningRecords(items) {
+  const confirmed = new Set(
+    items
+      .filter(
+        (row) => row.type === "message.sent" && row.status === "confirmed",
+      )
+      .map(({ id }) => id),
+  );
+  // Keep attempts whose outcome is unresolved or falls outside this page.
+  return items.filter(
+    (row) =>
+      row.type !== "message.send-attempt" || !confirmed.has(row.outcome?.id),
+  );
+}
+
+export function chatHistory(history, correctionAllowed) {
   return {
     ...history,
     source: undefined,
@@ -79,6 +100,8 @@ export function chatHistory(history) {
           )
           .map((key) => [key, row[key]]),
       );
+      if (correctionAllowed && item.corrections)
+        item.corrections = item.corrections.filter(correctionAllowed);
       if (row.bodyTruncated || row.summaryOmitted)
         item.continuation = { tool: "memory_read", id: row.id, offset: 0 };
       return item;
@@ -93,7 +116,7 @@ export function chatPersonCards(cards) {
   );
 }
 
-function chatNote(note) {
+function chatNote(note, correctionAllowed) {
   const unavailable = (note.sources || []).filter(
     (source) => !source.available,
   ).length;
@@ -101,7 +124,9 @@ function chatNote(note) {
     body: note.body,
     writtenAt: new Date(note.writtenAt).toISOString(),
     uncertainty: note.uncertainty,
-    corrections: note.corrections,
+    corrections: correctionAllowed
+      ? note.corrections?.filter(correctionAllowed)
+      : note.corrections,
     ...(unavailable
       ? {
           sourceWarning: `${unavailable} 条原始来源已不可用，不能补猜内容；用 work_notes 核对。`,
@@ -111,7 +136,10 @@ function chatNote(note) {
   };
 }
 
-export function chatHandoff(handoff, { replay = false } = {}) {
+export function chatHandoff(
+  handoff,
+  { replay = false, correctionAllowed } = {},
+) {
   if (!handoff) return null;
   const result = {};
   const sources = replay
@@ -128,7 +156,9 @@ export function chatHandoff(handoff, { replay = false } = {}) {
         .map((s) => ({
           id: s.id,
           available: s.available,
-          corrections: s.corrections,
+          corrections: correctionAllowed
+            ? s.corrections?.filter(correctionAllowed)
+            : s.corrections,
           recalled: s.recalled,
           recallNotice: s.recallNotice,
           kind: s.kind,
@@ -153,7 +183,9 @@ export function chatHandoff(handoff, { replay = false } = {}) {
         }
       : handoff.continuity;
   if (handoff.notes?.length) {
-    result.notes = handoff.notes.map(chatNote);
+    result.notes = handoff.notes.map((note) =>
+      chatNote(note, correctionAllowed),
+    );
     result.notesNotice =
       "未完成工作笔记：保留正文与不确定性，是工作解释而非客观事实；writtenAt 是记录时间，不是事件发生时间。来源及完整字段用 work_notes 读取，按 nextOffset 续页。";
     result.notesContinuation = { tool: "work_notes", offset: 0 };
@@ -173,13 +205,22 @@ export function chatHandoff(handoff, { replay = false } = {}) {
   return result;
 }
 
-export function chatStatus(runtime, ctx, history, handoff) {
+export function chatStatus(runtime, ctx, history, handoff, compact = false) {
   const memory = runtime.memory.bind(ctx.agentId),
     state = memory.state(ctx.conversation);
   const lines = [
     `处理水位：已处理至 seq=${state.readThroughSeq || 0}；本轮开场材料可提供的连续水位=${ctx.stagedOpening?.checkpoint.readThroughSeq ?? ctx.shownSeq ?? 0}。展示不等于处理，结束前只提交实际处理过的部分。`,
   ];
   if (
+    compact &&
+    ctx.allowedTools?.includes("conversation_read") &&
+    ctx.stagedOpening?.checkpoint.readGap?.tool === "conversation_read"
+  )
+    lines.push(
+      "旧输入有缺口，需补读时按 readGap 调用 conversation_read，再按返回的 nextAfterSeq 续页。",
+    );
+  if (
+    !compact &&
     ctx.allowedTools?.some((name) =>
       [
         "qq_send",
@@ -194,12 +235,12 @@ export function chatStatus(runtime, ctx, history, handoff) {
     )
   )
     lines.push(
-      "发送返回草稿时，先看 preparation。needs_input 按入口补齐原文，再用 qq_draft prepare 核对当前版本。ready 后自行决定，可修改或放弃，也可带 inputReview={token,decision:'continue'} 提交。普通群仅对确实无关的输入按记录 ID 给出原因。审阅和已读分别提交。",
+      "发送返回草稿时，先看 preparation。needs_input 按 hint 分批补齐原文，再核对当前草稿版本。ready 后自行决定，可修改或放弃，也可带 inputReview={token,decision:'continue'} 提交。普通群仅对确实无关的输入按记录 ID 给出原因。审阅和已读分别提交。",
     );
   const incomplete = history.items.filter(
     (x) => x.bodyTruncated || x.summaryOmitted,
   );
-  if (incomplete.length)
+  if (incomplete.length && !compact)
     lines.push(
       `未完整读取（先按入口续读，不能当作已读全文）：${JSON.stringify(incomplete.map(({ id, seq }) => ({ id, seq, continuation: { tool: "memory_read", id, offset: 0 } })))}`,
     );
@@ -225,11 +266,45 @@ export function chatStatus(runtime, ctx, history, handoff) {
   return lines;
 }
 
-export function wakeBackground(reasons) {
+export function chatFloor(floor, compact, focusId) {
+  if (!floor) return "";
+  if (!compact)
+    return `群聊现场（程序按 @、引用和发言记录算的，只是参考）：toYou 是对你说的；betweenOthers 是别人之间在说的话，to 是对象；answeredByOthers 是已经有别人接了的问题；recent 是最近 ${floor.recent.of} 条里你说了几条。${JSON.stringify(floor)}`;
+  const { toYou = [], betweenOthers, answeredByOthers, recent } = floor;
+  const others = toYou.filter((id) => id !== focusId);
+  if (
+    focusId &&
+    !others.length &&
+    !betweenOthers?.length &&
+    !answeredByOthers?.length
+  )
+    return "";
+  return `群聊现场（按 @ 与引用推断）：${JSON.stringify({
+    ...(others.length ? { toYou: others } : {}),
+    ...(betweenOthers?.length ? { betweenOthers } : {}),
+    ...(answeredByOthers?.length ? { answeredByOthers } : {}),
+    recent,
+  })}`;
+}
+
+export function wakeBackground(reasons, focusSeq) {
   const scheduled = reasons.filter(
     (r) => r.reason === "scheduled" && r.taskRunId,
   );
-  const background = reasons.filter((r) => !scheduled.includes(r));
+  const background = reasons.filter(
+    (r) =>
+      !scheduled.includes(r) &&
+      !(
+        focusSeq !== undefined &&
+        r.seq === focusSeq &&
+        (r.firstSeq === undefined || r.firstSeq === focusSeq) &&
+        ["private", "mention"].includes(r.reason) &&
+        !r.instruction &&
+        !r.intentId &&
+        !r.taskRunId &&
+        !r.rhythmWake
+      ),
+  );
   return [
     scheduled.length
       ? `本轮定时任务（管理员已登记的任务说明，结合当前聊天执行）：${JSON.stringify(scheduled)}`

@@ -1,3 +1,8 @@
+import { MAX_DESKTOP_ATTACHMENT_BODY } from "./home/desktop-attachments.mjs";
+import { MAX_DESKTOP_SCREEN_BODY } from "./home/desktop-screen.mjs";
+import { MAX_DESKTOP_NATIVE_BODY } from "./home/desktop-native.mjs";
+import { MAX_VIDEO_RELAY_FRAME, VIDEO_READ } from "./video/policy.mjs";
+import { desktopToken } from "./home/desktop-auth.mjs";
 import { deriveRelayToken } from "./core/relay-auth.mjs";
 import { finalizeMcpOutput, toolOutputText } from "./backends/tool-output.mjs";
 import { disabledMessageTimingSnapshot } from "./core/message-timing.mjs";
@@ -28,8 +33,16 @@ import { timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import { mcpResult, TOOL_NAMES } from "./tools/index.mjs";
 import { readiness } from "./core/readiness.mjs";
+import {
+  DESKTOP_PUBLIC_CADENCES,
+  DESKTOP_PUBLIC_FIELDS,
+} from "./home/desktop-home-policy.mjs";
 import { defaultAgentCapabilities } from "./core/default-config.mjs";
 import { activityPage, homeSummary } from "./core/activity.mjs";
+import {
+  listSessionTranscripts,
+  sessionTranscript,
+} from "./core/session-transcripts.mjs";
 import {
   ADMIN_AUTHOR,
   Board,
@@ -377,8 +390,10 @@ export function createServer({
   githubSecretFile,
   exportOptions,
   publicPort,
+  desktopLauncher,
 }) {
   const relayToken = deriveRelayToken(token);
+  const desktopKey = desktopToken(token);
   let stopping = false,
     closing;
   const requests = new Set();
@@ -472,6 +487,8 @@ export function createServer({
           "/document-reader.js",
           "/apps-ui.js",
           "/mind-ui.js",
+          "/session-transcripts-ui.js",
+          "/session-transcripts.css",
           "/projects-ui.js",
           "/project-participation.js",
           "/mood-ui.js",
@@ -502,9 +519,202 @@ export function createServer({
         res.end(fs.readFileSync(path.join(publicDir, file)));
         return;
       }
+      if (url.pathname === "/api/desktop-home/events") {
+        if (req.method !== "GET") return deny("METHOD", 405);
+        const local = ["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(
+          req.socket.remoteAddress,
+        );
+        if (!local || !equal(req.headers["x-desktop-home-token"], desktopKey))
+          return deny("UNAUTHORIZED", 401);
+        if (stopping || runtime.closed) throw Error("RUNTIME_CLOSING");
+        const client = url.searchParams.get("client");
+        const host = runtime.desktopVisits;
+        const epoch = url.searchParams.get("roomEpoch");
+        let started = false;
+        const subscriber = (payload, close) => {
+          if (!started) {
+            started = true;
+            res.writeHead(200, {
+              "content-type": "text/event-stream; charset=utf-8",
+              "cache-control": "no-store",
+              "x-content-type-options": "nosniff",
+            });
+          }
+          if (!res.destroyed) {
+            if (res.writableLength > 256 * 1024) {
+              res.destroy();
+              return;
+            }
+            res.write(`data: ${payload}\n\n`);
+            if (close) res.end();
+          }
+        };
+        if (!host.subscribe(client, epoch, subscriber))
+          return deny("DESKTOP_CONNECTION_FAILED", 409);
+        res.on("close", () => host.unsubscribe(client, epoch, subscriber));
+        return;
+      }
+      if (url.pathname === "/api/desktop-home/heartbeat") {
+        if (req.method !== "POST") return deny("METHOD", 405);
+        const local = ["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(
+          req.socket.remoteAddress,
+        );
+        if (!local || !equal(req.headers["x-desktop-home-token"], desktopKey))
+          return deny("UNAUTHORIZED", 401);
+        const input = await body(req, 48 * 1024);
+        if (input.action !== "sync") throw Error("INVALID_REQUEST");
+        if (stopping || runtime.closed) throw Error("RUNTIME_CLOSING");
+        return send(
+          runtime.desktopVisits.command(input, {
+            heartbeat: true,
+            epoch: req.headers["x-desktop-room-epoch"],
+          }),
+        );
+      }
+      if (url.pathname === "/api/desktop-home/client") {
+        if (req.method !== "POST") return deny("METHOD", 405);
+        const local = ["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(
+          req.socket.remoteAddress,
+        );
+        if (!local || !equal(req.headers["x-desktop-home-token"], desktopKey))
+          return deny("UNAUTHORIZED", 401);
+        // An existing desktop client can renew its lease while turns drain.
+        // The desktop host closes admission until maintenance ends.
+        const input = await body(req, 48 * 1024);
+        if (stopping || runtime.closed) throw Error("RUNTIME_CLOSING");
+        const state = runtime.desktopVisits.command(input);
+        if (state.room) desktopLauncher?.connected();
+        return send(state);
+      }
+      if (
+        url.pathname === "/api/desktop-home/status-card" ||
+        url.pathname === "/api/desktop-home/observation-review" ||
+        url.pathname === "/api/desktop-home/observation-verify" ||
+        url.pathname === "/api/desktop-home/attachment" ||
+        url.pathname === "/api/desktop-home/personal-drop" ||
+        url.pathname === "/api/desktop-home/personal-history" ||
+        url.pathname === "/api/desktop-home/video" ||
+        url.pathname === "/api/desktop-home/screen-result" ||
+        url.pathname === "/api/desktop-home/screen-claim" ||
+        url.pathname === "/api/desktop-home/native-result" ||
+        url.pathname === "/api/desktop-home/native-claim" ||
+        url.pathname === "/api/desktop-home/body-claim" ||
+        url.pathname === "/api/desktop-home/body-result"
+      ) {
+        if (req.method !== "POST") return deny("METHOD", 405);
+        const local = ["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(
+          req.socket.remoteAddress,
+        );
+        if (!local || !equal(req.headers["x-desktop-home-token"], desktopKey))
+          return deny("UNAUTHORIZED", 401);
+        if (url.pathname.endsWith("/status-card"))
+          return send(
+            runtime.desktopVisits.statusCards.open(await readBody(1024)),
+          );
+        if (url.pathname.endsWith("/personal-history"))
+          return send(
+            runtime.desktopVisits.personal.history(await readBody(1024)),
+          );
+        if (url.pathname.endsWith("/personal-drop"))
+          return send(
+            await runtime.desktopVisits.personal.drop(
+              await readBody(MAX_DESKTOP_ATTACHMENT_BODY + 16 * 1024),
+            ),
+          );
+        if (url.pathname.endsWith("/video"))
+          return send(
+            await runtime.desktopVisits.attachVideo(req.headers, req),
+          );
+        if (url.pathname.endsWith("/observation-review"))
+          return send(
+            runtime.desktopVisits.observation.review(await readBody(1024)),
+          );
+        if (url.pathname.endsWith("/observation-verify"))
+          return send(
+            runtime.desktopVisits.observation.verifyResult(await readBody(512)),
+          );
+        if (url.pathname.endsWith("/screen-claim"))
+          return send(runtime.desktopVisits.screen.claim(await readBody(512)));
+        if (url.pathname.endsWith("/screen-result")) {
+          const input = await readBody(MAX_DESKTOP_SCREEN_BODY);
+          return send(runtime.desktopVisits.screen.receive(input));
+        }
+        if (url.pathname.endsWith("/native-result")) {
+          const input = await readBody(MAX_DESKTOP_NATIVE_BODY);
+          return send(runtime.desktopVisits.native.receive(input));
+        }
+        if (url.pathname.endsWith("/body-claim"))
+          return send(runtime.desktopVisits.body.claim(await readBody(512)));
+        if (url.pathname.endsWith("/body-result"))
+          return send(
+            runtime.desktopVisits.body.receive(await readBody(16 * 1024)),
+          );
+        if (url.pathname.endsWith("/native-claim")) {
+          const input = await readBody(512);
+          return send(runtime.desktopVisits.native.claim(input));
+        }
+        const input = await readBody(MAX_DESKTOP_ATTACHMENT_BODY);
+        return send(await runtime.desktopVisits.attach(input));
+      }
+      if (url.pathname === "/api/desktop-home/observation-summaries") {
+        if (req.method !== "POST") return deny("METHOD", 405);
+        const local = ["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(
+          req.socket.remoteAddress,
+        );
+        if (!local || !equal(req.headers["x-admin-token"], token))
+          return deny("UNAUTHORIZED", 401);
+        return send(
+          runtime.desktopVisits.observation.transfer(
+            await readBody(1024 * 1024),
+          ),
+        );
+      }
+      if (url.pathname === "/api/desktop-home") {
+        const local = ["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(
+          req.socket.remoteAddress,
+        );
+        if (!equal(req.headers["x-admin-token"], token))
+          return deny("UNAUTHORIZED", 401);
+        // Proxied consoles may save the policy. Window launch is loopback-only.
+        const launcher = local ? desktopLauncher : undefined;
+        const desktop = runtime.desktopVisits;
+        const status = () => ({
+          enabled: desktop.configured(),
+          canLaunch: Boolean(launcher),
+          window: desktop.connected() ? "open" : (launcher?.state ?? "idle"),
+        });
+        if (req.method === "GET") return send(status());
+        if (req.method !== "POST") return deny("METHOD", 405);
+        const input = z
+          .object({ enabled: z.boolean() })
+          .strict()
+          .safeParse(await readBody(512));
+        if (!input.success) throw Error("INVALID_REQUEST");
+        const { enabled } = input.data;
+        if (enabled && launcher && !desktop.available())
+          throw Error("DESKTOP_VISIT_UNAVAILABLE");
+        if (enabled !== desktop.configured()) {
+          await runtime.changeConfig(
+            {
+              ...runtime.config,
+              desktopHome: { ...runtime.config.desktopHome, enabled },
+            },
+            runtime.configStore.revision,
+          );
+        }
+        if (!desktop.configured()) desktopLauncher?.cancel();
+        else if (enabled && desktop.available() && !desktop.connected())
+          launcher?.open(server.address().port);
+        return send(status());
+      }
       if (url.pathname === "/agent/catalog") {
         const ctx = runtime.capability(req.headers["x-agent-capability"]);
         if (req.method !== "POST") return send({ error: "METHOD" }, 405);
+        if (
+          ctx.runtimeKind === "desktop" &&
+          !equal(req.headers["x-agent-relay-token"], relayToken)
+        )
+          return deny("MCP_RELAY_AUTH_REQUIRED", 403);
         try {
           const catalogRequest = await readBody(undefined, ctx);
           if (ctx.runtimeKind === "subject-social")
@@ -570,7 +780,10 @@ export function createServer({
               finalizeToolOutput: (value, options) =>
                 runtime.finalizeToolOutput(ctx, value, {
                   ...options,
-                  maxBytes: 65024,
+                  maxBytes:
+                    relay && data.name === VIDEO_READ
+                      ? MAX_VIDEO_RELAY_FRAME - 512
+                      : 65024,
                 }),
             },
             original,
@@ -598,6 +811,13 @@ export function createServer({
         };
         try {
           if (ctx.inputEpoch !== epoch) throw Error("INPUT_EPOCH_CHANGED");
+          if (ctx.runtimeKind === "desktop") {
+            if (!relay) throw Error("MCP_RELAY_AUTH_REQUIRED");
+            // Authenticated relay tools can prove input arrived before the
+            // DSH prompt acknowledgement is returned over HTTP.
+            scopedCatalog(runtime, ctx, { names: [data.name] });
+            await ctx.desktopConsumeInput?.();
+          }
           if (
             ctx.requiresInputSubmission &&
             ctx.backendInputEpoch !== ctx.inputEpoch
@@ -1162,7 +1382,7 @@ export function createServer({
           turns: m.identity.list("model_turns").slice(0, 50),
           sessions: m.db
             .prepare(
-              "SELECT conversation,value FROM runtime WHERE agent_id=? AND (conversation='@subject' OR conversation LIKE 'group:%' OR conversation LIKE 'private:%')",
+              "SELECT conversation,value FROM runtime WHERE agent_id=? AND (conversation IN ('@subject','@desktop') OR conversation LIKE 'group:%' OR conversation LIKE 'private:%')",
             )
             .all(a.id)
             .map((r) => ({
@@ -1290,6 +1510,38 @@ export function createServer({
             homeSummary(runtime.memory, a.id, { now: runtime.now() }),
           ),
         });
+      if (req.method === "GET" && url.pathname === "/api/session-transcripts") {
+        const agent = runtime.agent(url.searchParams.get("agentId"));
+        const db = runtime.memory.db;
+        const key = url.searchParams.get("key");
+        const before = url.searchParams.get("before");
+        if (!key && !before) return send(listSessionTranscripts(db, agent.id));
+        if (
+          !key ||
+          !/^[a-f0-9]{64}$/.test(key) ||
+          (before && before.length > 100)
+        )
+          return send({ error: "INVALID_REQUEST" }, 400);
+        const read = new AbortController();
+        const disconnect = () => read.abort();
+        res.once("close", disconnect);
+        try {
+          const result = await sessionTranscript({
+            db,
+            dataRoot: path.dirname(runtime.memory.file),
+            agentId: agent.id,
+            key,
+            before,
+            now: runtime.now(),
+            signal: read.signal,
+          });
+          return result
+            ? send(result)
+            : send({ error: "RECORD_NOT_FOUND" }, 404);
+        } finally {
+          res.removeListener("close", disconnect);
+        }
+      }
       if (req.method === "GET" && url.pathname === "/api/activity") {
         const a = runtime.agent(url.searchParams.get("agentId"));
         const filter = url.searchParams.get("filter") || "all";
@@ -1636,6 +1888,8 @@ export function createServer({
           migrationWarnings: runtime.configStore.migrationWarnings || [],
           tools: TOOL_NAMES,
           agentDefaults: defaultAgentCapabilities(),
+          desktopPublicFields: DESKTOP_PUBLIC_FIELDS,
+          desktopPublicCadences: DESKTOP_PUBLIC_CADENCES,
         });
       if (req.method === "PUT" && url.pathname === "/api/config") {
         const data = await readBody();

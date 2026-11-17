@@ -163,14 +163,14 @@ export function failureSummary(error) {
 /**
  * @param {{run(params: import("./session-contract.mjs").RunParams): Promise<unknown>}} backend
  * @param {import("./session-contract.mjs").RunParams} params
- * @param {{onFailure?: (error: unknown, attempt: number) => void,
+ * @param {{retry?: boolean, onFailure?: (error: unknown, attempt: number) => void,
  *   onLateSession?: (session: import("./session-contract.mjs").StoredSession) => void,
  *   onRecovery?: (error: BackendTurnFailure, attempt: number) => string | void}} [hooks]
  */
 export async function runWithRecovery(
   backend,
   params,
-  { onFailure, onLateSession, onRecovery } = {},
+  { retry = true, onFailure, onLateSession, onRecovery } = {},
 ) {
   let session = params.session;
   /** @type {RecoveryFailure | undefined} */
@@ -219,6 +219,7 @@ export async function runWithRecovery(
         ...(recovery
           ? {
               inputImages: [],
+              appendPrompt: undefined,
               prompt:
                 "上一轮因可恢复的生成错误结束。继续尚未完成的部分，不要重做已经成功的工具操作；已发送或投递结果未知的 QQ 消息不得重发，不得换 requestId 或改写文案重发。依据保留的工具结果继续；若已完成则结束本轮。" +
                 (recovery.deliveryBlocked
@@ -240,6 +241,7 @@ export async function runWithRecovery(
       active = false;
       onFailure?.(error, attempt);
       if (
+        !retry ||
         params.signal.aborted ||
         !(error instanceof BackendTurnFailure) ||
         !error.recoverable ||

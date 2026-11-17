@@ -241,6 +241,7 @@ node src/main.mjs --data /path/to/private-data --port 3210
 - [连续聊天与联网策略](docs/CHAT-NETWORK-POLICY.md)
 - [消息链路时序观测与合成基准](docs/MESSAGE-TIMING.md)
 - [自主文件收发](docs/FILE-TRANSFER.md)
+- [视频概览和回看](docs/VIDEO.md)：桌面选本地视频，QQ 分享 B 站视频，角色按兴趣回看片段。
 - [图片、截图与文件资料库](docs/SAVED-MEDIA.md)
 - [平台浏览与分享](docs/APP-EXPLORATION-IMPLEMENTATION.md)
 - [GitHub 只读访问](docs/GITHUB-READ.md)
@@ -254,6 +255,7 @@ node src/main.mjs --data /path/to/private-data --port 3210
 **设计与参考**
 
 - [纸页小窝：真实居民、公共布局保存与留言板](docs/AI-HOME.md)
+- [桌面小窝（macOS / Windows）](docs/DESKTOP-HOME.md) · [桌面对话 Agent 三阶段计划](docs/plans/desktop-dialogue-agent.md)
 - [小窝社交恢复与回退](docs/AI-HOME-SOCIAL-RECOVERY.md)
 - [小窝二阶段社交验收记录](docs/AI-HOME-SOCIAL-ACCEPTANCE.md)
 - [小窝社交后端预算与临时上下文前置契约](docs/SOCIAL-BACKENDS.md)

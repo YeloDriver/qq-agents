@@ -7,7 +7,9 @@ import { PassThrough, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { temp } from "./helpers.mjs";
 import { antigravityHookAllowed } from "../src/backends/antigravity-guard.mjs";
+import http from "node:http";
 import { runAcp } from "../src/backends/antigravity-acp.mjs";
+import { AntigravityBackend } from "../src/backends/antigravity.mjs";
 import { AntigravityMedia } from "../src/backends/antigravity-media.mjs";
 import { validateConfig } from "../src/core/config.mjs";
 import { mediaLease } from "../src/tools/media-lease.mjs";
@@ -69,8 +71,11 @@ function fake(
             usage: { inputTokens: 999999 },
           },
         };
+        const override = overrides[msg.method];
         const result = Object.hasOwn(overrides, msg.method)
-          ? overrides[msg.method]
+          ? typeof override === "function"
+            ? override(msg, calls)
+            : override
           : defaults[msg.method];
         queueMicrotask(() => {
           if (msg.method === "session/prompt") {
@@ -398,6 +403,198 @@ test("ACP resumes only the supplied session and sets the configured model and ef
   assert.equal(f.calls[2].params.modelId, "synthetic");
   assert.equal(f.calls[3].params.value, "low");
 });
+test("ACP submits a captured desktop JPEG as native input in the same bridge turn", async () => {
+  const f = fake();
+  const events = [];
+  const image = { type: "image", mimeType: "image/jpeg", data: "AQID" };
+  let takes = 0;
+  await runAcp(
+    { ...options, desktop: true, desktopScreen: true },
+    "capture the fixture",
+    (event) => events.push(event),
+    f.launch,
+    [],
+    async () => {
+      takes++;
+      assert.equal(
+        f.calls.filter(({ method }) => method === "session/prompt").length,
+        1,
+      );
+      return { image, receiptId: "a".repeat(32) };
+    },
+    undefined,
+    async (receiptId) => {
+      assert.equal(receiptId, "a".repeat(32));
+    },
+  );
+  const prompts = f.calls.filter(({ method }) => method === "session/prompt");
+  assert.equal(takes, 1);
+  assert.equal(prompts.length, 2);
+  assert.equal(prompts[0].params.sessionId, prompts[1].params.sessionId);
+  assert.deepEqual(prompts[1].params.prompt[1], image);
+  assert.equal(events.filter(({ event }) => event === "result").length, 1);
+});
+test("ACP never acknowledges an image when its native prompt fails", async () => {
+  let acknowledgements = 0;
+  const f = fake({
+    "session/prompt": (_msg, calls) => ({
+      stopReason:
+        calls.filter(({ method }) => method === "session/prompt").length === 1
+          ? "end_turn"
+          : "cancelled",
+    }),
+  });
+  await assert.rejects(
+    runAcp(
+      { ...options, desktop: true, desktopScreen: true },
+      "capture",
+      () => {},
+      f.launch,
+      [],
+      async () => ({
+        image: { type: "image", mimeType: "image/jpeg", data: "AQID" },
+        receiptId: "a".repeat(32),
+      }),
+      undefined,
+      async () => {
+        acknowledgements++;
+      },
+    ),
+    /ANTIGRAVITY_PROTOCOL_ERROR/,
+  );
+  assert.equal(acknowledgements, 0);
+});
+test("ACP ignores a mismatched native prompt response for the captured frame", async () => {
+  let acknowledgements = 0;
+  const f = fake({
+    "session/prompt": (_msg, calls) =>
+      calls.filter(({ method }) => method === "session/prompt").length === 1
+        ? { stopReason: "end_turn" }
+        : JSON.stringify({
+            jsonrpc: "2.0",
+            id: 999,
+            result: { stopReason: "end_turn" },
+          }),
+  });
+  await assert.rejects(
+    runAcp(
+      { ...options, desktop: true, desktopScreen: true },
+      "capture",
+      () => {},
+      f.launch,
+      [],
+      async () => ({
+        image: { type: "image", mimeType: "image/jpeg", data: "AQID" },
+        receiptId: "a".repeat(32),
+      }),
+      undefined,
+      async () => {
+        acknowledgements++;
+      },
+    ),
+    /ANTIGRAVITY_PROTOCOL_ERROR/,
+  );
+  assert.equal(acknowledgements, 0);
+});
+test("ACP checks for a requested screenshot after delivering video", async () => {
+  const f = fake();
+  const calls = () =>
+    f.calls.filter(({ method }) => method === "session/prompt");
+  const video = { type: "image", mimeType: "image/jpeg", data: "AQID" };
+  const screen = { type: "image", mimeType: "image/jpeg", data: "BAUG" };
+  await runAcp(
+    { ...options, desktop: true, desktopScreen: true, videoFrames: true },
+    "watch the fixture",
+    () => {},
+    f.launch,
+    [],
+    async () =>
+      calls().length === 2
+        ? { image: screen, receiptId: "b".repeat(32) }
+        : null,
+    async () => (calls().length === 1 ? [video] : []),
+    async () => {},
+  );
+  assert.deepEqual(
+    calls().map(({ params }) =>
+      params.prompt.filter(({ type }) => type === "image"),
+    ),
+    [[], [video], [screen]],
+  );
+  assert(calls().every(({ params }) => params.sessionId === id));
+});
+
+test("ACP receives the full video rewatch with eight labelled frames and subtitles", async (t) => {
+  const f = fake();
+  const text = (text) => ({ type: "text", text });
+  const image = { type: "image", mimeType: "image/jpeg", data: "AQID" };
+  const parts = [
+    text("metadata"),
+    ...Array.from({ length: 8 }, (_, index) => [
+      text("frame " + index),
+      image,
+    ]).flat(),
+    text("subtitle"),
+  ];
+  let contents = parts;
+  const server = http.createServer((req, res) => {
+    if (req.method !== "POST" || req.url !== "/video-frames")
+      return res.writeHead(404).end();
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ contents }));
+    contents = [];
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const endpoint = process.env.QQ_AGY_ENDPOINT;
+  const token = process.env.QQ_AGY_TOKEN;
+  process.env.QQ_AGY_ENDPOINT = `http://127.0.0.1:${server.address().port}`;
+  process.env.QQ_AGY_TOKEN = "synthetic";
+  t.after(() => {
+    if (endpoint === undefined) delete process.env.QQ_AGY_ENDPOINT;
+    else process.env.QQ_AGY_ENDPOINT = endpoint;
+    if (token === undefined) delete process.env.QQ_AGY_TOKEN;
+    else process.env.QQ_AGY_TOKEN = token;
+  });
+  await runAcp(
+    { ...options, videoFrames: true },
+    "rewatch",
+    () => {},
+    f.launch,
+  );
+  const prompts = f.calls.filter(({ method }) => method === "session/prompt");
+  assert.deepEqual(prompts[1].params.prompt.slice(1), parts);
+  contents = [...parts, text("unexpected part")];
+  await assert.rejects(
+    runAcp(
+      { ...options, videoFrames: true },
+      "rewatch",
+      () => {},
+      fake().launch,
+    ),
+    /ANTIGRAVITY_PROTOCOL_ERROR/,
+  );
+});
+
+test("ACP resumes with a current tool route when a native alias is unavailable", async () => {
+  const f = fake();
+  await runAcp(
+    { ...options, session: id },
+    "send with qq_send",
+    () => {},
+    f.launch,
+  );
+  const [{ text }] = f.calls.at(-1).params.prompt;
+  assert.match(text, /if it is listed for this turn/i);
+  assert.match(text, /unknown tool.*before execution/i);
+  assert.match(
+    text,
+    /call_mcp_tool.*ServerName="qq-agents".*ToolName.*logical/i,
+  );
+  assert.match(text, /same requestId/);
+  assert.match(text, /tool errors from earlier turns do not determine/i);
+  assert(text.endsWith("\n\nsend with qq_send"));
+});
 for (const [name, overrides] of Object.entries({
   missingVision: { initialize: { protocolVersion: 1, agentCapabilities: {} } },
   malformed: { "session/prompt": "not json" },
@@ -471,6 +668,59 @@ test("ACP is opt-in and cannot be assigned to unrelated backends", () => {
       backends: [{ ...config.backends[0], type: "codex", cliProtocol: "acp" }],
     }),
   );
+});
+
+test("ACP pre-registers permitted reply and video tools in the native catalogue", async (t) => {
+  const root = temp(t);
+  const backend = new AntigravityBackend(
+    { type: "antigravity", cliProtocol: "acp", toolServers: [] },
+    { id: "probe" },
+    { root },
+  );
+  t.after(() => backend.close());
+  const media = new AntigravityMedia(undefined, true);
+  const custom = path.join(root, ".agents");
+  const agents = path.join(custom, "agents");
+  fs.mkdirSync(agents, { recursive: true });
+  const params = {
+    tools: [
+      "qq_send",
+      "qq_draft",
+      "qq_delivery_status",
+      "board_read",
+      "video_read",
+    ].map((name) => ({ name, inputSchema: { type: "object" } })),
+  };
+  const workspace = { workspace: root, custom, agents };
+  const check = () => {
+    const server = JSON.parse(
+      fs.readFileSync(path.join(custom, "mcp_config.json"), "utf8"),
+    ).mcpServers["qq-agents"];
+    assert.deepEqual(server.enabledTools, [
+      ...params.tools
+        .map(({ name }) => name)
+        .filter((name) => name !== "video_read"),
+      "qq_reply_call",
+      "qq_video_call",
+    ]);
+    assert.deepEqual(server.tools, {
+      qq_reply_call: { eager: true },
+      qq_delivery_status: { eager: true },
+      qq_video_call: { eager: true },
+    });
+    const guide = fs.readFileSync(path.join(agents, "qq-agents.md"), "utf8");
+    assert.match(
+      guide,
+      /use the native MCP tool if it is listed for this turn/i,
+    );
+    assert.match(guide, /qq_reply_call.*argumentsJson/);
+    assert.match(guide, /For video_read, use mcp_qq-agents_qq_video_call/);
+    assert.doesNotMatch(guide, /Call call_mcp_tool with ServerName/);
+  };
+  backend.configure(params, workspace, media);
+  check();
+  backend.configure({ ...params, session: { id } }, workspace, media);
+  check();
 });
 
 test("ACP native MCP aliases require exact server, tool and active catalogue", () => {

@@ -1,6 +1,16 @@
 import { QzoneApprovals } from "./qzone-approvals.mjs";
 import { SubjectExecution } from "./subject-execution.mjs";
 import { SocialRuntime } from "../home/social-runtime.mjs";
+import { DesktopHost } from "../home/desktop-host.mjs";
+import {
+  DESKTOP_OBSERVATION_CONVERSATION,
+  DESKTOP_WINDOW_TASK_CONVERSATION,
+  isDesktopActivity,
+  DESKTOP_CONVERSATION,
+  isDesktopConversation,
+} from "../home/desktop-decision.mjs";
+import { DESKTOP_VISIT_TOOL } from "../home/desktop-visits.mjs";
+import { DESKTOP_INVITATION_TOOL } from "../home/desktop-invitations.mjs";
 import { HOME_TOOLS } from "../home/policy.mjs";
 import { HomeService } from "../home/service.mjs";
 import {
@@ -24,17 +34,33 @@ import { recallBoundary } from "./recall-boundary.mjs";
 import { containsCredential } from "./secrets.mjs";
 import { sessionReference, recordRetirementCause } from "./session-records.mjs";
 import { isDeepStrictEqual } from "node:util";
+import { DeliveryRecovery } from "./delivery-recovery.mjs";
 import { DeliveryService } from "./delivery.mjs";
 import { recoverDraftArchives } from "./draft-delivery.mjs";
 import { QQDraftStore } from "../memory/qq-drafts.mjs";
 import { inputScope } from "../memory/input-state.mjs";
 import { safeToolFailure } from "../tools/errors.mjs";
 import { TurnRunner } from "./turn-runner.mjs";
+import { observeFamiliarity } from "./memory-recall.mjs";
+import { SemanticRecall } from "./semantic-recall.mjs";
 import { runtimeStatus } from "./runtime-status.mjs";
 import { observeInput } from "./input-progress.mjs";
 import { AppCursors } from "../apps/cursors.mjs";
 import { Diagnostics } from "./diagnostics.mjs";
 import { GeneratedImages } from "./generated-images.mjs";
+import { resolveFunctionalAgent } from "./functional-agents.mjs";
+import { FunctionalDelegation } from "./functional-delegation.mjs";
+import {
+  DESKTOP_ACTIVITY_DECISION,
+  DESKTOP_DECISION,
+  DESKTOP_HISTORY,
+  DESKTOP_MEMORY_TOOLS,
+  DESKTOP_SCREEN_VIEW,
+  DESKTOP_NATIVE_CONTROL,
+  DESKTOP_BROWSER_CONTROL,
+  DESKTOP_BODY_CONTROL,
+  FUNCTIONAL_AGENT_RESULT,
+} from "../tools/names.mjs";
 import { BackendConnections } from "./backend-connections.mjs";
 import { backendCapabilities } from "../backends/capabilities.mjs";
 import { ConnectionRecovery } from "./connection-recovery.mjs";
@@ -50,6 +76,7 @@ import { ContextLifecycle, SUBJECT } from "./lifecycle.mjs";
 import { SubjectInbox } from "./subject-inbox.mjs";
 import { SubjectCoordinator } from "./subject.mjs";
 import { CHAT_MIND_TOOLS, SUBJECT_TOOLS } from "../tools/mind.mjs";
+import { noteChecklistTool } from "./subject-checklist.mjs";
 import { BOARD_TOOLS } from "./board.mjs";
 import {
   githubPrivateContext,
@@ -126,6 +153,7 @@ export class Runtime {
     this.autoResume = new AutoResume(this);
     this.running = new Map();
     this.subjectExecution = new SubjectExecution();
+    this.desktopVisits = new DesktopHost(this);
     this.pending = new Map();
     this.capabilities = new Map();
     this.faults = new Map();
@@ -134,13 +162,17 @@ export class Runtime {
     this.retiredResources = new Set();
     this.closed = false;
     this.configDrain = null;
+    this.configChangesGroupAdmissionOnly = false;
     this.reconfiguringAgents = new Set();
     this.reconfiguringConnections = new Set();
     this.drafts = new QQDraftStore(memory, { clock: () => this.now() });
     this.delivery = new DeliveryService(this);
+    this.deliveryRecovery = new DeliveryRecovery(this);
     this.sendChains = this.delivery.chains;
     this.maintenance = new MaintenanceDrain(this);
     this.turns = new TurnRunner(this);
+    this.functionalDelegation = new FunctionalDelegation(this);
+    this.semanticRecall = new SemanticRecall(this);
     this.conversations = new ConversationEngine(this);
     this.scheduler = new TaskScheduler(this);
     this.operations = new Operations(this);
@@ -247,6 +279,7 @@ export class Runtime {
       this.homeSocial.maintain();
       this.nextSocialMaintenanceAt = this.now() + 60000;
     }
+    this.desktopVisits.refresh?.();
     if (this.maintenance.active) {
       this.socialRuntime?.stop("maintenance");
       return;
@@ -261,10 +294,13 @@ export class Runtime {
     this.contexts.tick();
     this.subject.tick();
     this.conversations.tick();
+    this.semanticRecall.tick();
     this.scheduler.tick();
     this.operations.expire();
   }
-  makeContext(agentId, conversation) {
+  makeContext(agentId, conversation, desktop) {
+    if (isDesktopConversation(conversation) !== Boolean(desktop))
+      throw Error("DESKTOP_VISIT_UNAVAILABLE");
     if (this.closed) throw Error("RUNTIME_CLOSING");
     if (this.maintenance.active) throw Error("UPDATE_IN_PROGRESS");
     if (this.reconfiguringAgents.has(agentId)) throw Error("CONFIG_CONFLICT");
@@ -283,6 +319,7 @@ export class Runtime {
       token: randomBytes(32).toString("base64url"),
       agentId,
       conversation,
+      functionalAgent: resolveFunctionalAgent(a, conversation),
       expires: Date.now() + a.behavior.turnTimeoutMs,
       subjectToolBudget: a.subject.maxToolCallsPerTurn,
       controller: new AbortController(),
@@ -299,6 +336,14 @@ export class Runtime {
       externalGrants: new Map(),
       confirmedSends: 0,
       shownSeq: 0,
+      ...(desktop && {
+        runtimeKind: "desktop",
+        controller: desktop.controller,
+        assertCurrent: desktop.assertCurrent,
+        desktopDecision: desktop.decide,
+        requiresInputSubmission: true,
+        allowedTools: this.toolsFor(a, conversation),
+      }),
     };
     ctx.persistTaint = () => {
       for (const marker of socialSources(this, ctx))
@@ -316,6 +361,97 @@ export class Runtime {
     };
     this.capabilities.set(ctx.token, ctx);
     return ctx;
+  }
+  makeFunctionalContext(
+    parent,
+    {
+      invocationId,
+      profile,
+      deadline,
+      controller,
+      assertCurrent,
+      maxLookups,
+      evidenceBeforeSeq,
+    },
+  ) {
+    const a = this.assertActive(parent);
+    const allowedTools = this.toolsFor(a, parent.conversation).filter(
+      (name) =>
+        profile.definition.tools.includes(name) &&
+        (!parent.allowedTools || parent.allowedTools.includes(name)),
+    );
+    const ctx = {
+      token: randomBytes(32).toString("base64url"),
+      runtimeKind: "functional-agent",
+      agentId: parent.agentId,
+      conversation: parent.conversation,
+      functionalAgent: profile,
+      invocationId,
+      controller,
+      expires: deadline,
+      inputEpoch: randomUUID(),
+      allowedTools: [...allowedTools, FUNCTIONAL_AGENT_RESULT],
+      privateRead: new Set(),
+      grants: new Set(),
+      maxLookups,
+      evidenceBeforeSeq,
+      lookups: 0,
+      assertCurrent,
+      requiresInputSubmission: true,
+    };
+    this.capabilities.set(ctx.token, ctx);
+    return ctx;
+  }
+  closeFunctionalContext(ctx) {
+    if (this.capabilities.get(ctx.token) === ctx)
+      this.capabilities.delete(ctx.token);
+  }
+  callFunctionalTool(ctx, name, args) {
+    return this.callTool(ctx, name, args, { deferInput: true });
+  }
+  validateFunctionalEvidence(ctx, evidenceIds) {
+    this.assertActive(ctx);
+    if (ctx.runtimeKind !== "functional-agent") throw Error("TOOL_DISABLED");
+    const boundary = recallBoundary(this, ctx);
+    for (const id of evidenceIds) {
+      if (!ctx.privateRead.has(id)) throw Error("RECALL_SOURCE_NOT_ALLOWED");
+      boundary.assertId(id);
+    }
+  }
+  toolsForContext(agent, ctx) {
+    if (ctx.desktopPublicResting)
+      return this.toolsFor(agent, ctx.conversation).filter(
+        (name) => name === DESKTOP_DECISION,
+      );
+    if (ctx.conversation === DESKTOP_WINDOW_TASK_CONVERSATION)
+      return this.toolsFor(agent, ctx.conversation);
+    if (
+      ctx.runtimeKind === "desktop" &&
+      ctx.conversation === DESKTOP_OBSERVATION_CONVERSATION
+    )
+      return this.toolsFor(agent, ctx.conversation);
+    if (
+      ctx.runtimeKind === "desktop" &&
+      (ctx.desktopScreenObserved || ctx.desktopPrivateObservation)
+    )
+      return this.toolsFor(agent, ctx.conversation).filter(
+        (name) =>
+          name === DESKTOP_DECISION ||
+          name === DESKTOP_HISTORY ||
+          (name === DESKTOP_BROWSER_CONTROL && ctx.desktopBrowserObserved) ||
+          (!ctx.desktopBrowserObserved &&
+            (name === DESKTOP_NATIVE_CONTROL ||
+              (name === DESKTOP_SCREEN_VIEW && !ctx.desktopScreenObserved))) ||
+          (name === "video_read" &&
+            (ctx.desktopVideoIds?.size > 0 || ctx.desktopRecentVideo)) ||
+          DESKTOP_MEMORY_TOOLS.includes(name),
+      );
+    if (ctx.runtimeKind !== "functional-agent")
+      return this.toolsFor(agent, ctx.conversation);
+    const current = this.toolsFor(agent, ctx.conversation);
+    return ctx.allowedTools.filter(
+      (name) => name === FUNCTIONAL_AGENT_RESULT || current.includes(name),
+    );
   }
   withContext(...args) {
     return this.trackWork(this.runWithContext(...args));
@@ -346,6 +482,54 @@ export class Runtime {
     return c;
   }
   toolsFor(a, conversation) {
+    if (conversation === DESKTOP_WINDOW_TASK_CONVERSATION) {
+      if (!this.config.desktopHome.interactionsEnabled) return [];
+      const names = [
+        DESKTOP_DECISION,
+        DESKTOP_BODY_CONTROL,
+        DESKTOP_SCREEN_VIEW,
+        DESKTOP_NATIVE_CONTROL,
+      ];
+      return this.toolsFor(a, DESKTOP_CONVERSATION).filter((name) =>
+        names.includes(name),
+      );
+    }
+    if (isDesktopActivity(conversation)) {
+      if (
+        !this.desktopVisits.configured() ||
+        !this.config.desktopHome.activityRoles.includes(a.id) ||
+        (conversation === DESKTOP_OBSERVATION_CONVERSATION &&
+          !this.config.desktopHome.autonomousObservation)
+      )
+        return [];
+      return toolAvailable(
+        a,
+        DESKTOP_BODY_CONTROL,
+        DESKTOP_CONVERSATION,
+        this.config,
+      )
+        ? [DESKTOP_ACTIVITY_DECISION, DESKTOP_BODY_CONTROL]
+        : [DESKTOP_ACTIVITY_DECISION];
+    }
+    if (conversation === DESKTOP_CONVERSATION) {
+      if (!this.desktopVisits.configured()) return [];
+      const candidates = new Set([
+        ...DESKTOP_MEMORY_TOOLS,
+        DESKTOP_SCREEN_VIEW,
+        DESKTOP_NATIVE_CONTROL,
+        DESKTOP_BROWSER_CONTROL,
+        DESKTOP_BODY_CONTROL,
+        ...a.tools,
+        "file_read",
+        "file_revise",
+        "subject_inbox_submit",
+        "subject_inbox_list",
+      ]);
+      const permitted = [...candidates].filter((name) =>
+        toolAvailable(a, name, conversation, this.config),
+      );
+      return [DESKTOP_DECISION, DESKTOP_HISTORY, ...permitted];
+    }
     if (conversation?.startsWith("@social:"))
       return this.config.homeSocial?.enabled
         ? this.socialRuntime
@@ -410,9 +594,17 @@ export class Runtime {
     if (conversation !== SUBJECT && selected.includes("qq_send"))
       selected.push("qq_delivery_status");
     selected.push(...HOME_TOOLS);
+    const desktopVisit = this.desktopVisits?.allows(a, conversation);
+    if (desktopVisit)
+      selected.push(DESKTOP_VISIT_TOOL, DESKTOP_INVITATION_TOOL);
+    const configured = resolveFunctionalAgent(a, conversation)?.definition
+      .tools;
     return [...new Set(selected)].filter(
       (name) =>
-        toolAvailable(a, name, conversation) &&
+        (![DESKTOP_VISIT_TOOL, DESKTOP_INVITATION_TOOL].includes(name) ||
+          desktopVisit) &&
+        (!configured || configured.includes(name)) &&
+        toolAvailable(a, name, conversation, this.config) &&
         (!name.startsWith("game_") || this.config.games.enabled) &&
         // Every chat and free-time session may use the board once it is on;
         // like mind tools it does not depend on each role's saved list.
@@ -463,9 +655,21 @@ export class Runtime {
     }
     if (inSilence(a, this.clock())) codes.push("QUIET_HOURS");
     if (conversation === undefined) return codes;
-    if (!allowed(a, conversation, this.config)) codes.push("NOT_ALLOWED");
+    if (
+      isDesktopConversation(conversation)
+        ? !this.desktopVisits.configured() ||
+          (this.updateMaintenance && !this.maintenance.allows(ctx))
+        : !allowed(a, conversation, this.config)
+    )
+      codes.push("NOT_ALLOWED");
     const state = this.memory.bind(a.id).state(conversation);
-    if (state.paused) codes.push("CONVERSATION_PAUSED");
+    if (
+      state.paused ||
+      ((isDesktopActivity(conversation) ||
+        conversation === DESKTOP_WINDOW_TASK_CONVERSATION) &&
+        this.memory.bind(a.id).state(DESKTOP_CONVERSATION).paused)
+    )
+      codes.push("CONVERSATION_PAUSED");
     // The turn that chose to go quiet may still finish bookkeeping; deliverNow blocks its sends.
     if (state.silenceUntil > this.now() && ctx?.selfSilenced !== true)
       codes.push("CONVERSATION_SILENCED");
@@ -478,6 +682,7 @@ export class Runtime {
     );
   }
   assertActive(ctx) {
+    ctx.assertCurrent?.();
     const stored = this.capabilities.get(ctx.token);
     if (
       stored !== ctx ||
@@ -610,12 +815,17 @@ export class Runtime {
     await this.backends.get(agentId)?.cancel?.();
   }
   // Stops one conversation's turn; the agent's other conversations and owner grants continue.
-  async cancelConversation(agentId, conversation) {
+  async cancelConversation(
+    agentId,
+    conversation,
+    source = "conversation-pause",
+    changes = [],
+  ) {
     this.games.worker.cancel(agentId, conversation);
     const key = agentId + "|" + conversation;
     for (const [token, ctx] of this.capabilities)
       if (ctx.agentId === agentId && ctx.conversation === conversation) {
-        this.abortContext(ctx, "conversation-pause");
+        this.abortContext(ctx, source, changes);
         this.capabilities.delete(token);
       }
     this.pending.delete(key);
@@ -623,7 +833,7 @@ export class Runtime {
     this.conversations.notify(agentId, conversation);
     const ctx = this.running.get(key);
     if (ctx) {
-      this.abortContext(ctx, "conversation-pause");
+      this.abortContext(ctx, source, changes);
       await ctx.done;
     }
   }
@@ -731,7 +941,16 @@ export class Runtime {
         results.push({ agentId: a.id, duplicate: true, ownEcho: true });
         continue;
       }
-      if (ownEcho)
+      if (ownEcho && e.senderId === c.accountId) {
+        this.deliveryRecovery.observeEcho(
+          {
+            agentId: a.id,
+            connectionId,
+            accountId: c.accountId,
+            conversation: e.conversation,
+          },
+          raw,
+        );
         mem.reconcileFromEcho({
           connectionId,
           accountId: c.accountId,
@@ -744,6 +963,7 @@ export class Runtime {
             .join(""),
           messageId: e.messageId,
         });
+      }
       const key = e.messageId
         ? `${connectionId}:${c.messageIdNamespace || "onebot"}:${e.conversation}:${e.kind}:${e.messageId}`
         : `${connectionId}:${e.kind}:${digest(raw)}`;
@@ -802,6 +1022,24 @@ export class Runtime {
           lastActivitySeq: archived.seq,
         });
       }
+      if (
+        e.kind === "message.received" &&
+        !ownEcho &&
+        e.direction === "in" &&
+        e.senderId !== c.accountId &&
+        !redactGame &&
+        !redactConfirmation
+      ) {
+        try {
+          observeFamiliarity(this, a, e.conversation, archived.id);
+        } catch (cause) {
+          this.diagnostics.report(Error("EVENT_PROCESSING_FAILED", { cause }), {
+            component: "runtime",
+            agentId: a.id,
+            conversation: e.conversation,
+          });
+        }
+      }
       this.conversations.notify(a.id, e.conversation);
       if (
         ![
@@ -843,6 +1081,13 @@ export class Runtime {
         if (await this.operations.command(a, e, archived)) continue;
         if (await this.scheduler.command(a, e, archived)) continue;
       }
+      if (e.kind === "message.received")
+        this.deliveryRecovery.checkInBackground({
+          agentId: a.id,
+          connectionId,
+          accountId: c.accountId,
+          conversation: e.conversation,
+        });
       const reason = this.conversations.reason(a, e, c.accountId, archived),
         addressed = this.conversations.addressed(a, e, c.accountId);
       if (voice) voice.reason = reason;
@@ -867,6 +1112,8 @@ export class Runtime {
         });
         continue;
       }
+      if (!peer && e.kind === "message.received")
+        this.desktopVisits?.interrupt(a.id);
       const wake = this.conversations.request(a.id, e.conversation, reason, {
         allowRestInterrupt: !redactConfirmation && !redactGame,
         seq: archived.seq,
@@ -1002,7 +1249,20 @@ export class Runtime {
   }
   async finalizeToolOutput(ctx, original, { encode, maxBytes = Infinity }) {
     const plan = ctx.stagedToolOutputs?.get(original);
-    if (!plan) return { wire: (await encode(original)).wire };
+    if (!plan) {
+      if (
+        ctx.runtimeKind === "functional-agent" ||
+        ctx.runtimeKind === "desktop"
+      )
+        this.assertActive(ctx);
+      const { wire } = await encode(original);
+      if (
+        ctx.runtimeKind === "functional-agent" ||
+        ctx.runtimeKind === "desktop"
+      )
+        this.assertActive(ctx);
+      return { wire };
+    }
     ctx.stagedToolOutputs.delete(original);
     const stale = () => !this.activeOutputEpoch(ctx, plan.epoch, plan.scope);
     if (stale()) throw Error("INPUT_EPOCH_CHANGED");
@@ -1108,28 +1368,52 @@ export class Runtime {
     const epoch = ctx.inputEpoch;
     const startedAt = Date.now(),
       calls = (ctx.toolCalls ||= []);
+    const checklist = ctx.subjectChecklist;
+    if (checklist) checklist.pendingTools++;
     const tracedSend =
       ctx.messageTimingId !== undefined && isTimedSendTool(name, args);
     if (tracedSend)
       this.messageTiming.mark(ctx.messageTimingId, "sendRequested");
     try {
       // Reserved before any await, so concurrent calls share one budget.
+      if (
+        ctx.runtimeKind === "functional-agent" &&
+        name !== FUNCTIONAL_AGENT_RESULT
+      ) {
+        this.assertActive(ctx);
+        if (!this.toolsForContext(this.agent(ctx.agentId), ctx).includes(name))
+          throw Error("TOOL_DISABLED");
+        if (ctx.lookups >= ctx.maxLookups)
+          throw Error("FUNCTIONAL_AGENT_TOOL_BUDGET");
+        ctx.lookups++;
+      }
       if (ctx.conversation === SUBJECT && name !== "subject_log") {
         const limit = ctx.subjectToolBudget;
         if ((ctx.subjectToolReservations || 0) >= limit)
           throw Error("SUBJECT_TOOL_BUDGET");
         ctx.subjectToolReservations = (ctx.subjectToolReservations || 0) + 1;
       }
+      const recordStatusCard = this.desktopVisits.captureStatusCard?.(
+        ctx,
+        name,
+      );
       const result = await this.executeTool(ctx, name, args);
+      if (
+        ctx.runtimeKind === "functional-agent" ||
+        ctx.runtimeKind === "desktop"
+      )
+        this.assertActive(ctx);
       if (ctx.inputEpoch !== epoch) {
         ctx.stagedToolOutputs?.delete(result);
         throw Error("INPUT_EPOCH_CHANGED");
       }
+      recordStatusCard?.(result);
       if (tracedSend && (result?.status === "stopped" || result?.preparation)) {
         const reason = timedStoppedSend(result, ctx.controller.signal.aborted);
         ctx.messageTimingToolOutcome = reason;
         this.messageTiming.stop(ctx.messageTimingId, reason);
       }
+      noteChecklistTool(ctx, name, args, result);
       if (calls.length < 50)
         calls.push({ name, ok: true, ms: Date.now() - startedAt });
       return deferInput ? result : await this.directToolOutput(ctx, result);
@@ -1149,10 +1433,26 @@ export class Runtime {
           ms: Date.now() - startedAt,
         });
       throw error;
+    } finally {
+      if (checklist) checklist.pendingTools--;
     }
   }
   async executeTool(ctx, name, args = {}) {
     const a = this.assertActive(ctx);
+    if (
+      ctx.videoFramesPending &&
+      [
+        DESKTOP_DECISION,
+        "video_read",
+        "qq_send",
+        "qq_send_burst",
+        "qq_draft",
+        "qq_send_file",
+        "qq_send_voice",
+        "qq_mark_read",
+      ].includes(name)
+    )
+      throw Error("VIDEO_FRAMES_PENDING");
     if (ctx.runtimeKind === "subject-social")
       this.socialRuntime.assertToolAllowed(ctx, name);
     for (const repo of privateGithubSources(ctx, this))
@@ -1161,11 +1461,20 @@ export class Runtime {
     for (const id of peerQzoneSources(this, ctx))
       ctx.privateRead.add(peerQzoneMarker(id));
     ctx.persistTaint?.();
+    const scoped =
+      ctx.runtimeKind === "functional-agent" ||
+      ctx.runtimeKind === "desktop" ||
+      ctx.functionalAgent?.definition.tools;
+    const current = scoped ? this.toolsForContext(a, ctx) : null;
     if (
-      !(ctx.allowedTools || this.toolsFor(a, ctx.conversation)).includes(
-        name,
-      ) ||
-      !toolAvailable(a, name, ctx.conversation)
+      !(
+        ctx.allowedTools ||
+        current ||
+        this.toolsFor(a, ctx.conversation)
+      ).includes(name) ||
+      (current
+        ? !current.includes(name)
+        : !toolAvailable(a, name, ctx.conversation, this.config))
     )
       throw Error("TOOL_DISABLED");
     let result = await dispatchTool(this, ctx, name, args, (validated) => {
@@ -1365,10 +1674,12 @@ export class Runtime {
   close() {
     if (this.closing) return this.closing;
     this.closed = true;
+    this.desktopVisits.reset?.();
     this.configDrain?.controller.abort(Error("RUNTIME_CLOSING"));
     this.updates?.close();
     clearInterval(this.ticker);
     this.autoResume.cancel("stopped");
+    this.semanticRecall.close();
     this.closing = this.closeResources();
     return this.closing;
   }
@@ -1395,6 +1706,7 @@ export class Runtime {
       ...this.config.agents.map((a) => cleanup(() => this.cancel(a.id))),
       ...[...this.backends.values()].map((b) => cleanup(() => b.close?.())),
       cleanup(() => this.backendConnections.drain()),
+      cleanup(() => this.desktopVisits.browser?.clear()),
     ]);
     while (this.jobs.size || this.work.size || this.sendChains.size)
       await Promise.allSettled([

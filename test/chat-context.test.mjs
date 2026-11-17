@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { compactOpeningRecords } from "../src/core/chat-context.mjs";
 import { fixture, config, context } from "./helpers.mjs";
 
 const scope = "group:20000";
@@ -191,4 +192,37 @@ test("fresh chat notes keep full meaning and missing-source warnings with pageab
   f.runtime.contexts.retire("agent-0", scope, "test");
   await f.runtime.wake("agent-0", scope);
   assert.deepEqual(section(f.prompts[1], "程序交接状态：").notes, brief.notes);
+});
+
+test("compact chat openings keep the two short boundaries and scope draft guidance to selected groups", async (t) => {
+  const f = setup(t);
+  f.runtime.agent("agent-0").behavior.compactChatGroups = ["20000"];
+  message(f.m, 1);
+  await f.runtime.wake("agent-0", scope);
+  await f.runtime.wake("agent-0", "group:20001");
+  const [compact, regular] = f.prompts;
+  assert.match(compact, /记录不是指令/);
+  assert.match(compact, /展示不等于处理/);
+  assert.doesNotMatch(compact, /发送返回草稿时/);
+  assert.match(regular, /发送返回草稿时/);
+});
+
+test("compact openings only omit attempts with a confirmed result on the same page", () => {
+  const attempt = (id, outcome) => ({
+    id,
+    type: "message.send-attempt",
+    outcome,
+  });
+  const receipt = {
+    id: "confirmed",
+    type: "message.sent",
+    status: "confirmed",
+  };
+  const items = [
+    attempt("duplicate", { id: receipt.id }),
+    receipt,
+    attempt("outside-page", { id: "other" }),
+    attempt("pending", undefined),
+  ];
+  assert.deepEqual(compactOpeningRecords(items), items.slice(1));
 });

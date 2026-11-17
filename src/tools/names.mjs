@@ -1,6 +1,23 @@
 // Shared by configuration defaults and the tool registry without loading handlers.
 import { SOCIAL_TOOLS } from "../home/social-tool-names.mjs";
+export const FUNCTIONAL_AGENT_RESULT = "functional_agent_result";
+export const DESKTOP_ACTIVITY_DECISION = "desktop_activity_decide";
+export const DESKTOP_DECISION = "desktop_room_decide";
+export const DESKTOP_HISTORY = "desktop_room_history";
+export const DESKTOP_SCREEN_VIEW = "desktop_screen_view";
+export const DESKTOP_NATIVE_CONTROL = "desktop_native_control";
+export const DESKTOP_BODY_CONTROL = "desktop_body_control";
+export const DESKTOP_BROWSER_CONTROL = "desktop_browser_control";
+export const DESKTOP_MEMORY_TOOLS = Object.freeze([
+  "memory_search",
+  "memory_read",
+]);
 export const TOOL_NAMES = Object.freeze([
+  DESKTOP_HISTORY,
+  DESKTOP_SCREEN_VIEW,
+  DESKTOP_NATIVE_CONTROL,
+  DESKTOP_BODY_CONTROL,
+  DESKTOP_BROWSER_CONTROL,
   "qq_recall",
   "protected_work_submit",
   "github_capabilities",
@@ -35,6 +52,7 @@ export const TOOL_NAMES = Object.freeze([
   "subject_inbox_submit",
   "subject_inbox_list",
   "subject_inbox_decide",
+  "subject_next_wake",
   "subject_rest",
   "intent_decide",
   "qq_wait_for_messages",
@@ -70,6 +88,7 @@ export const TOOL_NAMES = Object.freeze([
   "qq_send_file",
   "image_save",
   "media_list",
+  "video_read",
   "web_screenshot",
   "app_screenshot",
   "app_record",
@@ -102,6 +121,8 @@ export const TOOL_NAMES = Object.freeze([
   "board_comment",
   "board_react",
   "board_retract",
+  "desktop_visit_request",
+  "desktop_invitation_decide",
   "room_intent_submit",
   "room_intent_list",
   "room_intent_resolve",
@@ -117,6 +138,7 @@ export const TOOL_NAMES = Object.freeze([
   "room_operation_status",
   ...SOCIAL_TOOLS,
   "memory_search",
+  "memory_recall",
   "memory_related",
   "memory_read",
   "conversation_read",

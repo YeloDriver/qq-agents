@@ -29,6 +29,19 @@ const endBatch = (state) => {
   delete state.wakeBatchAt;
   delete state.wakeBatchSenders;
 };
+function discardWakes(state) {
+  state.pendingWakes = [];
+  delete state.rhythmDeferredUntil;
+  delete state.roleRestDeferred;
+  delete state.roleRestWake;
+  delete state.rhythmSleepPeriod;
+  delete state.rhythmBaseDueAt;
+  delete state.rhythmDirect;
+  delete state.rhythmLateChecked;
+  delete state.rhythmLateUntil;
+  delete state.wakeDueAt;
+  endBatch(state);
+}
 // Wait batchWindowMs after the latest message, at most batchMaxMs after the first;
 // a cap below the window keeps the window fixed from the first message.
 function slide(a, state, now, senderId) {
@@ -65,6 +78,70 @@ export class ConversationEngine {
   }
   write(id, conversation, state) {
     this.runtime.memory.bind(id).setState(conversation, state);
+  }
+  deferQueuedContact(id, intent, now, cooldown) {
+    if (intent.status !== "handedoff") return;
+    this.runtime.subject.transition(
+      id,
+      intent,
+      intent.expiresAt <= now ? "expired" : "deferred",
+      "queued contact opportunity no longer allowed",
+      { eligibleAt: now + (intent.reminder ? 0 : cooldown) },
+    );
+  }
+  revokeAdmission(id, conversation) {
+    const { runtime } = this;
+    const mem = runtime.memory.bind(id);
+    const state = mem.state(conversation);
+    const pending = state.pendingWakes || [];
+    discardWakes(state);
+    state.replyCheckAt = null;
+    if (state.wakeConfig?.sleepUntil != null)
+      state.wakeConfig.sleepUntil = null;
+    this.timing?.take(id, conversation, false);
+    this.write(id, conversation, state);
+    const now = this.now();
+    const cooldown = runtime.agent(id).subject.contactCooldownMs;
+    for (const wake of pending) {
+      if (wake.taskRunId)
+        runtime.scheduler.finish(
+          id,
+          wake.taskRunId,
+          "skipped",
+          "TASK_TARGET_NOT_ALLOWED",
+        );
+      if (wake.intentId) {
+        const intent = mem.identity.get("intentions", wake.intentId);
+        this.deferQueuedContact(id, intent, now, cooldown);
+      }
+    }
+  }
+  clearReplyChecks(id) {
+    const mem = this.runtime.memory.bind(id);
+    const rows = mem.db
+      .prepare(
+        `SELECT conversation,value FROM runtime WHERE agent_id=?
+          AND (conversation LIKE 'group:%' OR conversation LIKE 'private:%')
+          AND (json_extract(value,'$.replyCheckAt') IS NOT NULL
+            OR EXISTS (SELECT 1 FROM json_each(value,'$.pendingWakes') AS wake
+              WHERE json_extract(wake.value,'$.reason')='replyCheck'))`,
+      )
+      .all(id);
+    for (const row of rows) {
+      const state = JSON.parse(row.value);
+      state.replyCheckAt = null;
+      if (state.pendingWakes?.length) {
+        state.pendingWakes = state.pendingWakes.filter(
+          (wake) => wake.reason !== "replyCheck",
+        );
+        if (!state.pendingWakes.length) {
+          delete state.wakeDueAt;
+          endBatch(state);
+          this.timing?.take(id, row.conversation, false);
+        }
+      }
+      mem.setState(row.conversation, state);
+    }
   }
   notify(id, conversation) {
     this.waiters.get(id + "|" + conversation)?.();
@@ -212,6 +289,11 @@ export class ConversationEngine {
         x.intentId === intentId,
     );
     if (existing) {
+      // Keep the first input for the review boundary and the latest for the wake.
+      if (seq > 0) {
+        const first = existing.firstSeq ?? existing.seq;
+        existing.firstSeq = first > 0 ? Math.min(first, seq) : seq;
+      }
       existing.seq = Math.max(existing.seq, seq);
       if (addressed) existing.addressed = true;
     } else
@@ -348,6 +430,8 @@ export class ConversationEngine {
       return { queued: true, rateLimited: true };
     }
     const pending = state.pendingWakes.filter((x) => {
+      if (x.reason === "replyCheck" && !a.behavior.replyCheckEnabled)
+        return false;
       if (x.intentId) {
         const i = runtime.memory
           .bind(id)
@@ -355,15 +439,9 @@ export class ConversationEngine {
         const valid =
           i.status === "handedoff" &&
           i.expiresAt > now &&
-          runtime.subject.contactOpportunity(a, conversation);
-        if (!valid && i.status === "handedoff")
-          runtime.subject.transition(
-            id,
-            i,
-            i.expiresAt <= now ? "expired" : "deferred",
-            "queued contact opportunity no longer allowed",
-            { eligibleAt: now + a.subject.contactCooldownMs },
-          );
+          runtime.subject.contactOpportunity(a, conversation, i);
+        if (!valid)
+          this.deferQueuedContact(id, i, now, a.subject.contactCooldownMs);
         return valid;
       }
       return x.taskRunId || !x.seq || x.seq > (state.readThroughSeq || 0);
@@ -371,17 +449,7 @@ export class ConversationEngine {
     const rhythmWake =
       state.roleRestWake ??
       (state.rhythmDeferredUntil <= now ? state.rhythmSleepPeriod : null);
-    state.pendingWakes = [];
-    delete state.rhythmDeferredUntil;
-    delete state.roleRestDeferred;
-    delete state.roleRestWake;
-    delete state.rhythmSleepPeriod;
-    delete state.rhythmBaseDueAt;
-    delete state.rhythmDirect;
-    delete state.rhythmLateChecked;
-    delete state.rhythmLateUntil;
-    delete state.wakeDueAt;
-    endBatch(state);
+    discardWakes(state);
     if (!pending.length) {
       this.timing?.take(id, conversation, false);
       this.write(id, conversation, state);
@@ -424,6 +492,7 @@ export class ConversationEngine {
       s = this.state(ctx.agentId, ctx.conversation);
     s.noActionCount = ctx.confirmedSends ? 0 : (s.noActionCount || 0) + 1;
     if (
+      a.behavior.replyCheckEnabled &&
       !ctx.wakeConfigured &&
       s.noActionCount < a.behavior.noActionLimit &&
       ctx.confirmedSends &&
@@ -454,7 +523,9 @@ export class ConversationEngine {
         mode === "active" || infinite ? null : this.now() + (sleepMs || 300000),
     };
     state.replyCheckAt =
-      mode === "active" ? this.now() + a.behavior.replyCheckMs : null;
+      mode === "active" && a.behavior.replyCheckEnabled
+        ? this.now() + a.behavior.replyCheckMs
+        : null;
     ctx.wakeConfigured = true;
     this.write(a.id, ctx.conversation, state);
     return state.wakeConfig;
@@ -610,11 +681,12 @@ export class ConversationEngine {
       if (
         s.replyCheckAt &&
         s.replyCheckAt <= now &&
-        !(s.proactiveCooldownUntil > now)
+        (!a.behavior.replyCheckEnabled || !(s.proactiveCooldownUntil > now))
       ) {
         s.replyCheckAt = null;
         this.write(a.id, conversation, s);
-        this.request(a.id, conversation, "replyCheck");
+        if (a.behavior.replyCheckEnabled)
+          this.request(a.id, conversation, "replyCheck");
       }
       const result = this.flush(a.id, conversation);
       if (result.queued && !result.rateLimited) {

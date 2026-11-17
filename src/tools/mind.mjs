@@ -15,6 +15,7 @@ import { correctionDefinitions, correctionTool } from "./corrections.mjs";
 import { frameworkDefinitions, frameworkTool } from "./framework.mjs";
 import { SUBJECT_APP_TOOLS } from "../apps/policy.mjs";
 import { identityAnchors } from "../core/prompts.mjs";
+import { isDesktopToolContext } from "./desktop-policy.mjs";
 import { z } from "zod";
 import { randomUUID } from "node:crypto";
 import { privateGithubSources } from "../github/policy.mjs";
@@ -267,7 +268,7 @@ export const mindDefinitions = {
       .strict(),
   ],
   subject_inbox_submit: [
-    "普通聊天里把休息、联系或接力的提议交给自己的主人格。有空尽快看，忙时等收尾。usefulUntil 是参考时间；同一 requestId 重试不会再提交。休息和发送以实际决定和回执为准。",
+    "普通聊天里把休息、联系、QQ 管理员明确托付的定时提醒或接力的提议。提醒用 reminder，eventId 填本轮已读到的管理员原始来信记录 ID，minutes 从来信算起，note 写清提醒事项交给自己的主人格。桌面小窝支持联系和工作接力。有空尽快看，忙时等收尾。usefulUntil 是参考时间；同一 requestId 重试不会再提交。休息和发送以实际决定和回执为准。",
     z
       .object({
         requestId: text.regex(/^[A-Za-z0-9_-]{1,100}$/),
@@ -316,6 +317,14 @@ export const mindDefinitions = {
             .strict(),
           z
             .object({
+              kind: z.literal("reminder"),
+              eventId: text.max(100),
+              minutes: z.number().int().min(10).max(1440),
+              note: z.string().trim().min(1).max(200),
+            })
+            .strict(),
+          z
+            .object({
               kind: z.literal("handoff"),
               reference: z
                 .object({
@@ -331,11 +340,11 @@ export const mindDefinitions = {
       .strict(),
   ],
   subject_inbox_list: [
-    "主人格查看当前可处理的全部会话提议。来源聊天只能查看自己已收到的决定回执。",
+    "主人格查看当前可处理的全部会话提议。来源聊天查看自己的决定回执；桌面还可核对已关联的 QQ 投递状态。",
     z.object({ offset: z.number().int().min(0).default(0) }).strict(),
   ],
   subject_inbox_decide: [
-    "主人格处理提议。rest 选休息时长；focus 选专注时长并暂缓新的主动联系；take 接下工作或相处回顾；social 排队受控串门或共同活动；accept 采纳原有联系或小窝提议，小窝执行用 execute 并传当前版本；contact 另设联系有效期；defer 指定再看时间，dismiss 放下。",
+    "主人格处理提议。rest 选休息时长；focus 选专注时长并暂缓新的主动联系；take 接下工作或相处回顾；social 排队受控串门或共同活动；accept 采纳 QQ 托付提醒、原有联系或小窝提议；批准提醒前用 memory_read 核对原始来信中的明确托付，小窝执行用 execute 并传当前版本；contact 另设联系有效期；defer 指定再看时间，dismiss 放下。",
     z.discriminatedUnion("action", [
       z.object({ ...reviewFields, action: z.literal("accept") }).strict(),
       z
@@ -376,6 +385,15 @@ export const mindDefinitions = {
       z.object({ ...reviewFields, action: z.literal("dismiss") }).strict(),
     ]),
   ],
+  subject_next_wake: [
+    "仅主人格可安排一次空闲唤醒。用 minutes 设置 10 至 1440 分钟后的时间，note 简记届时要做什么。新设定替换上次，仍受原有检查额度、作息与暂停规则约束。",
+    z
+      .object({
+        minutes: z.number().int().min(10).max(1440),
+        note: z.string().trim().min(1).max(200),
+      })
+      .strict(),
+  ],
   subject_rest: [
     "主人格自主决定休息 1 分钟至 24 小时。已有回合收尾后开始计时。earlyWake 选 none（到期）、owner（主人私聊）或 direct（也允许符合唤醒策略的 @ 或引用）；原有暂停、权限和额度仍生效。",
     z.object(restFields).strict(),
@@ -394,7 +412,7 @@ export const mindDefinitions = {
   ],
 };
 export const CHAT_MIND_TOOLS = Object.keys(mindDefinitions).filter(
-  (n) => n !== "self_review" && n !== "subject_log",
+  (n) => !["self_review", "subject_log", "subject_next_wake"].includes(n),
 );
 export const SUBJECT_TOOLS = [
   ...Object.keys(frameworkDefinitions),
@@ -438,6 +456,7 @@ export const SUBJECT_TOOLS = [
   "subject_inbox_list",
   "subject_inbox_decide",
   "subject_rest",
+  "subject_next_wake",
   "qq_profile_read",
   "qq_profile_update",
   "qzone_read",
@@ -462,6 +481,7 @@ function executeMindTool(runtime, ctx, name, args) {
       "person_item",
       "project",
       "mood_set",
+      "subject_next_wake",
     ].includes(name) &&
     (socialSources(runtime, ctx).length > 0 ||
       peerQzoneSources(runtime, ctx).length > 0 ||
@@ -502,19 +522,25 @@ function executeMindTool(runtime, ctx, name, args) {
       nextOffset: args.offset + 10 < rows.length ? args.offset + 10 : null,
     };
   }
-  if (name === "self_propose")
+  if (name === "self_propose") {
+    if (isDesktopToolContext(ctx))
+      runtime.assertSafeOutput(ctx, JSON.stringify(args));
     return identity.propose(args, ctx, a.selfPolicy, now);
+  }
   if (name === "self_review")
     return identity.review(args, ctx, a.selfPolicy, now);
   if (name === "self_withdraw")
     return identity.withdraw(args.id, args.expectedRevision, ctx, now);
-  if (name === "work_note")
+  if (name === "work_note") {
+    if (isDesktopToolContext(ctx))
+      runtime.assertSafeOutput(ctx, JSON.stringify(args));
     return identity.saveNote(
       args,
       ctx.conversation,
       now,
       contextProtection(runtime, ctx),
     );
+  }
   if (name === "work_notes") {
     const rows = recallBoundary(runtime, ctx).rows(
       identity.notes(ctx.conversation),
@@ -690,6 +716,8 @@ function executeMindTool(runtime, ctx, name, args) {
   if (name === "subject_inbox_decide")
     return runtime.subjectInbox.decide(ctx, args);
   if (name === "subject_rest") return runtime.subjectInbox.rest(ctx, args);
+  if (name === "subject_next_wake")
+    return runtime.subject.scheduleNextWake(ctx, args);
   if (name === "intent_create") return runtime.subject.create(ctx, args);
   if (name === "intent_list") {
     const rows = recallBoundary(runtime, ctx)
@@ -722,6 +750,15 @@ function executeMindTool(runtime, ctx, name, args) {
 export function mindTool(runtime, ctx, name, args) {
   const result = executeMindTool(runtime, ctx, name, args);
   trackSocialMindOutput(runtime, ctx, result);
+  if (name === "projects" && isDesktopToolContext(ctx)) {
+    const projects = result.items || [result.project || result];
+    trackMindRecords(
+      runtime,
+      ctx,
+      projects.flatMap((project) => [project, ...(project.steps || [])]),
+      "project",
+    );
+  }
   if (name === "work_note" || name === "work_notes")
     trackMindRecords(
       runtime,

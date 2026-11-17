@@ -1,6 +1,6 @@
 // @ts-check
 import { ToneReviewSuggested } from "../core/tone-check.mjs";
-import { InputReviewRequired } from "../core/input-review.mjs";
+import { InputReviewRequired, UnseenWatermark } from "../core/input-review.mjs";
 
 const draftFailures = new WeakMap();
 
@@ -116,6 +116,12 @@ function validationIssues(issues) {
 
 /** @param {any} error */
 function safeFailure(error) {
+  if (error instanceof UnseenWatermark)
+    return {
+      code: error.message,
+      readCheckpoint: error.checkpoint,
+      hint: "已读水位未通过校验。按 readGap 补读，或提交本轮实际处理且在 readThroughSeq 范围内的水位。",
+    };
   if (error instanceof InputReviewRequired)
     return {
       code: error.message,
@@ -167,6 +173,22 @@ function safeFailure(error) {
     };
   /** @type {Record<string, string>} */
   const hints = {
+    VIDEO_FRAMES_PENDING:
+      "End this model request now without calling another tool. The bridge will attach the requested frames in the same conversation.",
+    VIDEO_SOURCE_READ_REQUIRED:
+      "Read the exact current-chat card first: call memory_read with id equal to video_read.sourceId and offset=0. Follow nextOffset until the record is complete, then retry overview with the same sourceId and linkIndex in this turn. A conversation_read aroundId result does not count as reading the card as current input. No frames have been delivered yet.",
+    VIDEO_SOURCE_DENIED:
+      "Use the current video source or the recent video reference shown in this conversation. For a QQ follow-up, supply the current human message event as requestId. If the source expired or was recalled, no frames are available.",
+    VIDEO_RANGE_INVALID:
+      "For rewatch use a positive range of at most 30000 ms within durationMs. If you have no recent video reference, read the current source overview first.",
+    VIDEO_TURN_LIMIT:
+      "One video overview and one optional rewatch are available in this turn.",
+    VIDEO_DECODER_UNAVAILABLE:
+      "FFmpeg and FFprobe are required. No video pixels were delivered.",
+    VIDEO_SOURCE_UNAVAILABLE:
+      "Bilibili did not provide a supported public video stream for this link or part. No video pixels were delivered.",
+    VIDEO_TIMEOUT:
+      "The video operation timed out. No pixels from this operation were delivered.",
     INVALID_QQ_FACE:
       "No message was sent. Use a registered standard QQ face ID in segments, such as {type:'face',id:'20'} for 偷笑. Do not guess an unknown ID or use a textual [QQ表情：名称] marker as a send command.",
     REACT_ALREADY_ATTEMPTED:
@@ -198,11 +220,11 @@ function safeFailure(error) {
     QQ_DRAFT_SUPERSEDED:
       "This creation request refers to an older version of the draft. Read the current draft for the revised content and exact receipts.",
     QQ_DRAFT_DELIVERY_UNRESOLVED:
-      "A prior delivery in this chat is pending or unknown. Check qq_delivery_status; only a verified receipt or an administrator's explicit verdict settles it. Do not try another request ID, wording, or send tool.",
+      "A prior delivery in this chat is pending or unknown. Use qq_delivery_status with verifyRequestId to check an actual receipt in this group. After 60 seconds a later human message can receive a separate reply. Leave the original draft and content untouched until the receipt is resolved.",
     QQ_DRAFT_CONTINUE_REQUIRED:
       "Use qq_draft to read, revise, prepare, or discard the saved version. Continue requires the token from a ready preparation. Repeating the original send call only returns the existing status.",
     DELIVERY_UNKNOWN:
-      "The gateway could not confirm whether this message reached QQ (for example QQ dropped offline mid-send); it may already be visible. Do not send it again or change requestId. The program marks it sent when QQ's own copy arrives, otherwise the administrator checks it in the console.",
+      "The gateway could not confirm delivery. Use qq_delivery_status with the actual verifyRequestId to check this group. Do not send it again or change requestId. If evidence is missing, the receipt stays unknown for the administrator to review.",
     MOOD_CHANGE_NEEDS_CAUSE:
       "Your current mood is strong (intensity 4 or 5) and still in effect, so it was not changed. Read it with mood_read. To change or clear it, cite in evidence at least one record that happened after it was written: someone's later explanation or message, or your own subject_log after you thought the misunderstanding over or did something else and settled down. You do not need anyone to coax you out of it. Without a new cause, keep the mood; it ends on its own when it expires.",
     PERSON_ITEM_CLOSE_NEEDS_MESSAGE:

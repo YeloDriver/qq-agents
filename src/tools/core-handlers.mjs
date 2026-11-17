@@ -1,3 +1,4 @@
+import { noteChecklistRead } from "../core/subject-checklist.mjs";
 import { assertHomeSceneMedia } from "../home/scene-media.mjs";
 import { mediaLease } from "./media-lease.mjs";
 import { trackSocial, socialSources } from "../core/social-protection.mjs";
@@ -17,6 +18,8 @@ import {
 } from "../core/input-review.mjs";
 import { sendDraftTool } from "./qq-drafts.mjs";
 import { githubMarker, privateGithubSources } from "../github/policy.mjs";
+import { isDesktopToolContext } from "./desktop-policy.mjs";
+import { allowed } from "../core/config.mjs";
 import { readEventImage } from "./image-read.mjs";
 import { synthesize } from "./speech.mjs";
 import { externalArguments, externalResult } from "./external-media.mjs";
@@ -79,7 +82,38 @@ function track(ctx, items) {
 async function handle_memory_search(runtime, ctx, args, name) {
   const mem = runtime.memory.bind(ctx.agentId);
 
-  const r = recallPage(runtime, ctx, mem.search(args, ctx.conversation));
+  const functional = ctx.runtimeKind === "functional-agent";
+  const query = functional
+    ? {
+        ...args,
+        conversation: ctx.conversation,
+        connectionId: runtime.agent(ctx.agentId).connectionId,
+        conversationType: undefined,
+        type: "event",
+        offset: 0,
+        cursor: ctx.evidenceBeforeSeq
+          ? {
+              beforeSeq: ctx.evidenceBeforeSeq,
+              eventOffset: 0,
+              diaryOffset: 0,
+              eventsDone: false,
+              diariesDone: true,
+            }
+          : undefined,
+        contextBefore: 0,
+        contextAfter: 0,
+      }
+    : args;
+  if (functional) {
+    const { project } = recallBoundary(runtime, ctx);
+    const { items } = mem.search(query, ctx.conversation, {
+      projectEvent: project,
+    });
+    track(ctx, items);
+    // Pagination can also describe matches outside this projection.
+    return { items };
+  }
+  const r = recallPage(runtime, ctx, mem.search(query, ctx.conversation));
   track(ctx, [...r.items, ...r.diaries]);
   return r;
 }
@@ -88,24 +122,36 @@ async function handle_memory_related(runtime, ctx, args, name) {
 
   const boundary = recallBoundary(runtime, ctx);
   boundary.assert(mem.readRecord({ id: args.id }, ctx.conversation));
-  const r = mem.related(args, ctx.conversation);
-  r.items = r.items
-    .filter((x) => boundary.allowed(x.record))
-    .map((x) => ({
-      ...x,
-      links: x.links?.filter((link) => boundary.allowed({ id: link.toId })),
-    }));
+  const functional = ctx.runtimeKind === "functional-agent";
+  const r = mem.related(
+    functional ? { ...args, afterSeq: 0 } : args,
+    ctx.conversation,
+  );
+  r.items = r.items.flatMap((x) => {
+    const record = functional
+      ? boundary.project(x.record)
+      : boundary.allowed(x.record) && x.record;
+    if (!record) return [];
+    const links = x.links?.filter((link) =>
+      boundary.allowed({ id: link.toId }),
+    );
+    return [functional ? { record, links: links || [] } : { ...x, links }];
+  });
   track(
     ctx,
     r.items.map((x) => x.record),
   );
-  return r;
+  return functional ? { anchorId: r.anchorId, items: r.items } : r;
 }
 async function handle_memory_read(runtime, ctx, args, name) {
   const mem = runtime.memory.bind(ctx.agentId);
 
-  const item = mem.readRecord(args, ctx.conversation);
-  recallBoundary(runtime, ctx).assert(item);
+  const row = mem.readRecord(args, ctx.conversation);
+  const boundary = recallBoundary(runtime, ctx);
+  const functional = ctx.runtimeKind === "functional-agent";
+  const item = functional ? boundary.project(row) : row;
+  if (!item) throw Error("RECALL_SOURCE_NOT_ALLOWED");
+  if (!functional) boundary.assert(item);
   let version;
   const r = mem.read(
     { ...args, maxChars: inlineChatInputChars(runtime, ctx, args.maxChars) },
@@ -118,6 +164,8 @@ async function handle_memory_read(runtime, ctx, args, name) {
     },
   );
   track(ctx, [r]);
+  // A delegated read is evidence for the child only, never a QQ input receipt.
+  if (functional) return r;
   const stage = (result, commit) => {
     runtime.stageToolInput(ctx, result, commit, [item]);
     return result;
@@ -156,6 +204,11 @@ async function handle_memory_read(runtime, ctx, args, name) {
         runtime.contexts.commitSeen(ctx, staged);
       });
     }
+    if (ctx.subjectChecklist?.activityIds.has(item.id))
+      return stage(r, () => {
+        pages.delete(r.id);
+        noteChecklistRead(runtime, ctx, [item]);
+      });
   } else {
     const inputVersion =
       item.conversation === ctx.conversation &&
@@ -195,7 +248,14 @@ async function handle_conversation_read(runtime, ctx, args, name) {
   if (!r.markReadEligible) {
     if (r.items.some((item) => item.conversation === ctx.conversation))
       rememberSources(mem, ctx.conversation, r.items);
-    runtime.stageToolInput(ctx, r, undefined, r.items);
+    runtime.stageToolInput(
+      ctx,
+      r,
+      r.items.some(({ id }) => ctx.subjectChecklist?.activityIds.has(id))
+        ? () => noteChecklistRead(runtime, ctx, r.items)
+        : undefined,
+      r.items,
+    );
     return r;
   }
   const staged = runtime.contexts.stageSeen(ctx, r.items);
@@ -216,6 +276,13 @@ async function handle_conversation_read(runtime, ctx, args, name) {
 }
 async function handle_diary_write(runtime, ctx, args, name) {
   const mem = runtime.memory.bind(ctx.agentId);
+  if (isDesktopToolContext(ctx)) {
+    runtime.assertSafeOutput(ctx, JSON.stringify(args));
+    if (name === "diary_revise")
+      recallBoundary(runtime, ctx).assert(
+        mem.readRecord({ id: args.id }, ctx.conversation),
+      );
+  }
 
   const protectedOperations = [...ctx.privateRead].some((id) =>
     /^(operations|operations-result):/.test(id),
@@ -320,6 +387,14 @@ async function handle_qq_image_read(runtime, ctx, args, name) {
     .get(args.id, ctx.agentId);
   if (!row) throw Error("RECORD_NOT_FOUND");
   const event = mem.event(row, ctx.conversation);
+  if (isDesktopToolContext(ctx)) {
+    const agent = runtime.agent(ctx.agentId);
+    if (
+      event.connectionId !== agent.connectionId ||
+      !allowed(agent, event.conversation, runtime.config)
+    )
+      throw Error("FILE_SOURCE_DENIED");
+  }
   recallBoundary(runtime, ctx).assert(event);
   track(ctx, [event]);
   const media = await readEventImage(runtime, ctx, event, args);
@@ -355,6 +430,7 @@ async function handle_sticker_collect(runtime, ctx, args, name) {
 }
 async function handle_sticker_read(runtime, ctx, args, name) {
   const meta = runtime.media.metadata(ctx.agentId, args.mediaId);
+  if (isDesktopToolContext(ctx)) recallBoundary(runtime, ctx).assert(meta);
   taintMedia(ctx, meta);
   const result = await runtime.media.view(
     ctx.agentId,
@@ -476,8 +552,16 @@ export const coreHandlers = {
   diary_revise: handle_diary_write,
   qq_send: handle_qq_send,
   qq_recall: recallMessage,
-  qq_delivery_status: (runtime, ctx, args) =>
-    deliveryPage(runtime.memory.bind(ctx.agentId), ctx.conversation, args),
+  qq_delivery_status: async (runtime, ctx, { verifyRequestId, ...page }) => {
+    const verification = await runtime.deliveryRecovery.verify(
+      ctx,
+      verifyRequestId,
+    );
+    return {
+      ...deliveryPage(runtime.memory.bind(ctx.agentId), ctx.conversation, page),
+      ...(verification ? { verification } : {}),
+    };
+  },
   generated_image_list: handle_generated_image_list,
   qq_mark_read: handle_qq_mark_read,
   qq_set_silence: handle_qq_set_silence,

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { config, fixture } from "./helpers.mjs";
+import { config, fixture, settle } from "./helpers.mjs";
 import { TOOL_NAMES } from "../src/tools/names.mjs";
 import { estimateTextTokens } from "../src/core/lifecycle.mjs";
 
@@ -65,6 +65,52 @@ test("ACP estimate tracks original UTF-16 characters and compacted tokens", (t) 
     ctx.estimatedTokens,
     estimateTextTokens(first) + estimateTextTokens(second),
   );
+});
+
+test("ACP fallback includes the subject checklist continuation in its token budget", async (t) => {
+  const cfg = acpConfig({ capacityTokens: 131072 });
+  cfg.agents[0].subject.enabled = true;
+  let eventId, beforeChecklist, expectedTokens, observedTokens;
+  let continuations = 0;
+  const f = acpFixture(t, {
+    cfg,
+    run: async (params) => {
+      params.saveSession(
+        params.session || { id: "checklist-budget", backend: "antigravity" },
+      );
+      const ctx = f.runtime.running.get("agent-0|@subject");
+      if (params.prompt.startsWith("收尾检查单")) {
+        continuations++;
+        expectedTokens = beforeChecklist + estimateTextTokens(params.prompt);
+        observedTokens = ctx.estimatedTokens;
+        return;
+      }
+      await params.callTool("memory_read", { id: eventId });
+      beforeChecklist = ctx.estimatedTokens;
+    },
+  });
+  const now = Date.UTC(2026, 0, 1, 12);
+  f.runtime.clock = () => new Date(now);
+  const memory = f.store.bind("agent-0");
+  eventId = memory.append({
+    connectionId: "qq-0",
+    conversation: "group:20000",
+    kind: "message.received",
+    senderId: "30000",
+    messageId: "1000",
+    dedupe: "checklist-budget-message",
+    body: "以后请叫我小林。",
+    occurredAt: new Date(now).toISOString(),
+    payload: { trustedInput: true, accountId: "10000" },
+  }).id;
+  memory.setState("@subject", {
+    ...memory.state("@subject"),
+    nextCheckAt: now,
+  });
+  f.runtime.subject.tick();
+  await settle(f.runtime);
+  assert.equal(continuations, 1);
+  assert.equal(observedTokens, expectedTokens);
 });
 
 test("ACP full tool catalog at 65536 tokens keeps a continuous session across turns", async (t) => {

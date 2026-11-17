@@ -1,0 +1,407 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
+    />
+    <title>桌面小窝</title>
+    <link rel="stylesheet" href="style.css" />
+    <script type="module" src="renderer.js"></script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <template id="panel-template">
+      <main class="panel">
+        <header class="header">
+          <div class="header-title">
+            <img
+              class="nest-door"
+              src="../../public/home-preview/assets/door.webp"
+              alt=""
+            />
+            <h1>桌面小窝</h1>
+            <span class="edition" hidden></span>
+          </div>
+          <div class="header-actions">
+            <button
+              type="button"
+              class="tools-launch"
+              aria-haspopup="dialog"
+              hidden
+            >
+              <span aria-hidden="true">···</span> 小窝工具<i
+                class="grant-indicator"
+                hidden
+              ></i>
+            </button>
+            <button
+              class="icon-button close"
+              aria-label="收起小窝"
+              title="收起小窝"
+            >
+              ×
+            </button>
+          </div>
+        </header>
+        <nav class="tabs" aria-label="小窝页面">
+          <button data-tab="visits" aria-pressed="true">来访</button>
+          <button data-tab="chat" aria-pressed="false">聊天</button>
+          <button data-tab="observation" aria-pressed="false" hidden>
+            观察
+          </button>
+        </nav>
+        <p
+          class="body-announcement sr-only"
+          role="status"
+          aria-atomic="true"
+        ></p>
+        <section id="visits">
+          <div class="section-heading">
+            <h2>邀请来访</h2>
+          </div>
+          <div class="door-settings" hidden>
+            <label for="door-mode">主动来访</label>
+            <select id="door-mode">
+              <option value="off">关闭敲门</option>
+              <option value="welcome">欢迎敲门</option>
+              <option value="always">随时欢迎</option>
+              <option value="busy">正在忙</option>
+            </select>
+            <button type="button" class="secondary knock-trial">
+              试一次敲门
+            </button>
+          </div>
+          <div class="knock-card" hidden>
+            <span class="knock-label"></span>
+            <button type="button" class="primary knock-accept">请进</button>
+            <button type="button" class="secondary knock-dismiss">
+              下次吧
+            </button>
+          </div>
+          <div class="guest-list"></div>
+          <p class="room-notice" role="status"></p>
+          <p class="observation-ended" role="status" hidden></p>
+          <section
+            class="guest-activities"
+            aria-labelledby="guest-activities-title"
+            hidden
+          >
+            <h3 id="guest-activities-title">桌宠活动</h3>
+            <div class="guest-activity-list"></div>
+          </section>
+          <section
+            class="recent-bubbles guest-activities"
+            aria-label="最近动态"
+            hidden
+          >
+            <h3>最近动态</h3>
+            <ul></ul>
+          </section>
+          <button type="button" class="secondary body-zones" hidden>
+            设置桌宠禁停区
+          </button>
+          <div class="sample-settings" hidden>
+            <button class="settings secondary" aria-expanded="false">
+              刷新设置
+            </button>
+            <form class="timer-settings" hidden>
+              <label for="minutes">定时刷新</label>
+              <input
+                type="number"
+                min="1"
+                max="1440"
+                step="1"
+                id="minutes"
+                value="60"
+                aria-label="刷新间隔（分钟）"
+              />
+              <span>分钟</span>
+              <label class="switch"
+                ><input id="timer-on" type="checkbox" checked /> 启用</label
+              >
+              <button type="submit" class="secondary">保存</button>
+            </form>
+          </div>
+        </section>
+        <section id="chat" hidden>
+          <div class="audience" aria-label="在场名单"></div>
+          <div
+            class="thread"
+            tabindex="0"
+            role="log"
+            aria-label="聊天记录"
+          ></div>
+          <div class="chat-tools">
+            <p class="turn-status" role="status" hidden></p>
+            <div class="task-draft" hidden>
+              <span></span
+              ><button type="button" class="quiet task-clear">取消</button>
+            </div>
+            <div class="window-task-feedback" hidden>
+              <p class="window-task-status" role="status"></p>
+              <button type="button" class="quiet window-task-stop" hidden>
+                取消窗口任务
+              </button>
+            </div>
+            <form class="composer">
+              <button
+                type="button"
+                class="composer-plus secondary"
+                aria-label="附件和窗口任务"
+                aria-expanded="false"
+                aria-controls="composer-menu"
+                hidden
+              >
+                ＋
+              </button>
+              <label class="sr-only" for="message">发到房间</label>
+              <input
+                id="message"
+                maxlength="1000"
+                autocomplete="off"
+                placeholder="说点什么…"
+              />
+              <button type="submit" class="primary">发送</button>
+            </form>
+            <p class="attachment-status" role="status" hidden></p>
+            <p class="observation-ended" role="status" hidden></p>
+          </div>
+          <div id="composer-menu" class="composer-menu" hidden>
+            <button
+              type="button"
+              class="secondary attach"
+              hidden
+              aria-label="发送附件"
+            >
+              添加附件
+            </button>
+            <button type="button" class="secondary open-task" hidden>
+              窗口任务
+            </button>
+          </div>
+        </section>
+        <section id="observation-results" aria-label="观察记录" hidden>
+          <h2>观察记录</h2>
+          <p>角色的观察回复直接显示在本页，摘要会自动保存。</p>
+          <p class="results-scope"></p>
+          <p class="observation-ended" role="status" hidden></p>
+          <section
+            class="results-replies"
+            aria-labelledby="observation-replies-title"
+          >
+            <h3 id="observation-replies-title">观察回复</h3>
+            <p class="results-status" role="status" hidden></p>
+            <ul></ul>
+          </section>
+          <p class="results-summary-limit" role="status" hidden>
+            观察摘要已达到保存上限。删除旧摘要后，新摘要可以继续保存。
+          </p>
+          <details class="results-records">
+            <summary>已保存的观察摘要</summary>
+            <p class="results-records-status" role="status"></p>
+            <ul></ul>
+          </details>
+        </section>
+        <dialog class="chat-sheet" aria-labelledby="chat-sheet-title">
+          <header>
+            <h2 id="chat-sheet-title"></h2>
+            <button
+              type="button"
+              class="icon-button sheet-close"
+              aria-label="关闭面板"
+            >
+              ×
+            </button>
+          </header>
+          <div class="chat-sheet-body">
+            <div class="desktop-permissions">
+              <section
+                class="desktop-permission companion-options"
+                aria-label="陪伴模式"
+                hidden
+              >
+                <label
+                  >陪伴模式
+                  <select class="companion-mode">
+                    <option value="privacy">独处</option>
+                    <option value="presence">同桌陪伴</option>
+                    <option value="work">一起动手</option>
+                  </select>
+                </label>
+                <p class="companion-status" role="status"></p>
+                <details class="frame-receipts" hidden>
+                  <summary>近期画面交付</summary>
+                  <ul></ul>
+                </details>
+                <details>
+                  <summary>敏感应用黑名单</summary>
+                  <label
+                    >每行填写一个应用名或软件包标识
+                    <textarea
+                      class="sensitive-applications"
+                      rows="3"
+                      maxlength="6060"
+                    ></textarea>
+                  </label>
+                  <button
+                    type="button"
+                    class="quiet sensitive-applications-save"
+                  >
+                    保存黑名单
+                  </button>
+                </details>
+              </section>
+              <div class="desktop-permission screen-view" hidden>
+                <strong>查看屏幕</strong>
+                <button type="button" class="secondary screen-view-button">
+                  授权查看屏幕
+                </button>
+                <p class="screen-grant-count" hidden></p>
+                <p class="desktop-permission-status" role="status" hidden></p>
+              </div>
+              <div class="desktop-permission observation" hidden>
+                <strong>自主观察窗口</strong>
+                <button
+                  type="button"
+                  class="secondary"
+                  aria-describedby="observation-retention-notice"
+                >
+                  授权自主观察窗口
+                </button>
+                <p class="observation-target" hidden></p>
+                <p class="desktop-permission-status" role="status" hidden></p>
+                <p id="observation-retention-notice" hidden>
+                  回复与摘要会自动出现在本机观察页。画面仅交给本次观察的模型服务，服务可能按自身规则保留画面和会话。
+                </p>
+                <ul class="observation-ineligible" hidden></ul>
+              </div>
+              <div class="desktop-permission display-observation" hidden>
+                <div>
+                  <strong>自主观察显示器</strong>
+                  <p class="display-grant-count"></p>
+                </div>
+                <button
+                  type="button"
+                  class="secondary display-manage"
+                  aria-label="管理自主观察显示器"
+                >
+                  管理 ›
+                </button>
+              </div>
+              <div class="desktop-permission native-control" hidden>
+                <strong>操作本机窗口</strong>
+                <button type="button" class="secondary">授权控制窗口</button>
+                <p class="native-holder" hidden></p>
+                <button type="button" class="quiet native-switch" hidden>
+                  更换操作者
+                </button>
+                <p class="desktop-permission-status" role="status" hidden></p>
+              </div>
+              <div class="desktop-permission browser-control" hidden>
+                <strong>访问站点</strong>
+                <button type="button" class="secondary browser-control-button">
+                  授权访问站点
+                </button>
+                <p class="desktop-permission-status" role="status" hidden></p>
+              </div>
+            </div>
+            <section class="display-manager" hidden>
+              <button type="button" class="quiet display-back">
+                ‹ 小窝工具
+              </button>
+              <p class="read-help"></p>
+              <div class="display-roster"></div>
+              <button type="button" class="primary display-add">
+                选择角色与显示器
+              </button>
+              <button type="button" class="quiet read-revoke-all" hidden>
+                撤销全部
+              </button>
+            </section>
+            <form class="display-picker" hidden>
+              <button type="button" class="quiet display-cancel">
+                ‹ 自主观察显示器
+              </button>
+              <fieldset class="read-selection">
+                <legend>角色和查看目标</legend>
+                <label
+                  ><input type="checkbox" class="read-select-all" />
+                  全选可授权角色</label
+                >
+                <label
+                  >统一目标
+                  <select class="read-common-target"></select
+                ></label>
+                <div class="read-choices"></div>
+              </fieldset>
+              <p class="display-limits"></p>
+              <div class="sheet-actions">
+                <button type="button" class="secondary display-cancel">
+                  取消
+                </button>
+                <button type="submit" class="primary display-confirm">
+                  确认授权
+                </button>
+              </div>
+            </form>
+            <p class="display-error" role="status" hidden></p>
+            <section class="task-picker" hidden>
+              <div class="window-task-options" hidden>
+                <label class="sr-only" for="window-task-scope">发送方式</label>
+                <select id="window-task-scope">
+                  <option value="">普通桌边消息</option>
+                  <option value="screen" hidden disabled>
+                    先靠近再查看窗口
+                  </option>
+                  <option value="native" hidden disabled>
+                    先靠近再操作窗口
+                  </option>
+                </select>
+                <label class="sr-only" for="window-task-role">执行角色</label>
+                <select id="window-task-role" hidden></select>
+              </div>
+
+              <div class="sheet-actions">
+                <button type="button" class="primary use-task">
+                  带入输入框
+                </button>
+              </div>
+            </section>
+          </div>
+        </dialog>
+        <dialog
+          class="browser-permission-dialog"
+          aria-labelledby="browser-permission-title"
+        >
+          <form class="browser-permission-form">
+            <h2 id="browser-permission-title">授权隔离浏览器</h2>
+            <label for="browser-role">角色</label>
+            <select id="browser-role" required></select>
+            <label for="browser-origin">站点来源</label>
+            <input
+              id="browser-origin"
+              type="url"
+              maxlength="300"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="https://example.com"
+              required
+            />
+            <p class="browser-permission-error" role="alert" hidden></p>
+            <div class="browser-permission-actions">
+              <button type="button" class="secondary browser-permission-cancel">
+                取消
+              </button>
+              <button type="submit" class="primary browser-permission-submit">
+                继续
+              </button>
+            </div>
+          </form>
+        </dialog>
+      </main>
+    </template>
+  </body>
+</html>
